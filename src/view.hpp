@@ -48,6 +48,12 @@ private:
     void rod(float x, float top, float bottom, float half, SDL_Color base);
     void drawPlunger(const Physics& physics, Uint8 alpha, float held);
     void disc(Vec2 c, float r, SDL_Color color);
+    // The ball: polished steel, which mirrors the colours around it.
+    void makeChrome();
+    void chrome(const Ball& ball, Uint8 alpha);
+    SDL_Color around(Vec2 at) const;  // the playfield's colour there
+    SDL_Texture* chrome_ = nullptr;
+    std::vector<SDL_Color> surroundings_;  // the playfield picture, very small
     void quad(Vec2 a, Vec2 b, Vec2 c, Vec2 d, SDL_Color color);
     void fill(const std::vector<Vec2>& convex, SDL_Color color);  // with smoothed edges
     void feather(const std::vector<SDL_Vertex>& v, const std::vector<int>& indices, SDL_Texture* texture);

@@ -288,6 +288,30 @@ void Physics::searchFor(Ball& ball) {
     ball.vel = polar({0, 0}, kDirections[ball.searches++ % kSearches], speed);
 }
 
+bool Physics::underRamp(const Ball& ball) const {
+    const float above = ball.z + 2 * kBallRadius - 10;  // clear of the ball
+    for (const Ramp& r : ramps_) {
+        if (off_[size_t(r.item)]) continue;
+        const OnRamp o = locate(r, ball.pos);
+        if (!o.beyond && o.distance <= o.half && o.height >= above) return true;
+    }
+    // A moulded ramp is a model whose floor slopes; flat ones are covers.
+    if (floorGrid_.empty()) return false;
+    const int column = std::clamp(int((ball.pos.x - left_) / kCell), 0, columns_ - 1);
+    const int row = std::clamp(int((ball.pos.y - top_) / kCell), 0, rows_ - 1);
+    for (int i : floorGrid_[size_t(row * columns_ + column)]) {
+        const Floor& f = floors_[size_t(i)];
+        const Vec2 u = f.p[1] - f.p[0], v = f.p[2] - f.p[0], d = ball.pos - f.p[0];
+        const float det = u.x * v.y - u.y * v.x;
+        const float a = (d.x * v.y - d.y * v.x) / det, b = (u.x * d.y - u.y * d.x) / det;
+        if (a < 0 || b < 0 || a + b > 1 || off_[size_t(f.item)] || dropped_[size_t(f.item)]) continue;
+        const float uz = f.z[1] - f.z[0], vz = f.z[2] - f.z[0];
+        const Vec2 rise{(uz * v.y - vz * u.y) / det, (vz * u.x - uz * v.x) / det};
+        if (f.z[0] + a * uz + b * vz >= above && length(rise) > 0.1f) return true;
+    }
+    return false;
+}
+
 // Holes that the ball falls through lead to ramps below the playfield, which
 // carry it to a kicker at their end.
 void Physics::linkSubways() {

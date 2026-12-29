@@ -98,6 +98,8 @@ public:
     const std::vector<Flipper>& flippers() const { return flippers_; }
     bool hasPlunger() const { return hasPlunger_; }
     // Some tables hide theirs: a coil kickback, or a launcher they model themselves.
+    // Whether a ramp passes over the ball, so that it is seen through one.
+    bool underRamp(const Ball& ball) const;
     bool plungerVisible() const { return hasPlunger_ && plungerVisible_; }
     // Where a ball waits to be launched, if the table has such a place.
     bool hasLane() const { return hasLane_; }

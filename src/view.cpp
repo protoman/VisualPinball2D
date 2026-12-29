@@ -83,6 +83,7 @@ View::View(SDL_Renderer* renderer, const Table& table)
         if (table.items[size_t(i)].type == ItemType::Flasher && !lettered[size_t(i)])
             for (Shape& shape : buildFlash(table, table.items[size_t(i)], i)) flashes_.push_back(std::move(shape));
     measure();
+    makeChrome();
     for (const Shape& shape : scene_) texture(shape.image, shape.sharp);
     for (const Shape& shape : flashes_) texture(shape.image);
 }
@@ -143,6 +144,7 @@ SDL_Texture* View::texture(const std::string& name, bool sharp) {
 
 View::~View() {
     SDL_DestroyTexture(lightMap_);
+    SDL_DestroyTexture(chrome_);
     for (auto& [name, texture] : textures_)
         if (texture) SDL_DestroyTexture(texture);
     for (SDL_Texture* layer : layers_)
@@ -564,6 +566,162 @@ void View::disc(Vec2 c, float r, SDL_Color color) {
 
 void View::quad(Vec2 a, Vec2 b, Vec2 c, Vec2 d, SDL_Color color) { fill({a, b, c, d}, color); }
 
+namespace {
+constexpr int kSkin = 128;                          // pixels across the ball's picture
+constexpr int kAroundWide = 24, kAroundTall = 48;   // and of the playfield's colours
+}  // namespace
+
+// Draws a chrome sphere once, seen from above, and shrinks the playfield to a
+// few blocks of colour for it to mirror.
+void View::makeChrome() {
+    std::vector<uint32_t> pixels(size_t(kSkin * kSkin), 0);
+    const auto step = [](float a, float b, float x) {
+        const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
+        return t * t * (3 - 2 * t);
+    };
+    // What a steel ball shows in a lit room: silver all round, hard-edged dark
+    // shapes across the middle and bright streaks between them. In unit circle.
+    static const std::vector<std::vector<Vec2>> kDark = {
+        {{0.08f, -0.92f}, {0.37f, -0.84f}, {0.64f, -0.66f}, {0.78f, -0.42f}, {0.82f, -0.18f}, {0.73f, 0.07f},
+         {0.65f, 0.14f}, {0.55f, -0.06f}, {0.40f, -0.22f}, {0.20f, -0.44f}, {0.07f, -0.68f}},
+        {{-0.77f, -0.21f}, {-0.61f, -0.36f}, {-0.43f, -0.45f}, {-0.31f, -0.36f}, {-0.23f, -0.18f},
+         {-0.31f, -0.11f}, {-0.41f, 0.10f}, {-0.46f, 0.22f}, {-0.61f, 0.13f}, {-0.75f, -0.08f}},
+        {{-0.25f, -0.10f}, {-0.12f, -0.27f}, {0.05f, -0.31f}, {0.21f, -0.27f}, {0.37f, -0.05f},
+         {0.50f, 0.24f}, {0.37f, 0.36f}, {0.06f, 0.39f}, {-0.17f, 0.37f}, {-0.37f, 0.30f}}};
+    static const std::array<std::pair<Vec2, Vec2>, 3> kStreaks = {
+        {{{-0.39f, 0.18f}, {-0.24f, -0.10f}}, {{0.27f, -0.28f}, {0.57f, 0.16f}}, {{-0.13f, -0.31f}, {0.03f, -0.39f}}}};
+    const auto away = [](Vec2 p, Vec2 a, Vec2 b) {  // distance to a segment
+        const float dx = b.x - a.x, dy = b.y - a.y;
+        const float t = std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy), 0.f, 1.f);
+        return std::hypot(p.x - a.x - dx * t, p.y - a.y - dy * t);
+    };
+    for (int py = 0; py < kSkin; ++py)
+        for (int px = 0; px < kSkin; ++px) {
+            const float x = (float(px) + 0.5f) / kSkin * 2 - 1, y = (float(py) + 0.5f) / kSkin * 2 - 1;
+            const Vec2 p{x, y};
+            const float out = std::hypot(x, y);
+            // Silver, whitest at the upper left and greyer below.
+            float shade = 0.66f + 0.3f * step(0.3f, -0.9f, y + 0.6f * x) - 0.1f * step(0.3f, 1.f, y);
+            shade *= 1 - 0.3f * step(0.88f, 1.f, out);
+            for (const auto& shape : kDark) {
+                bool inside = false;
+                float edge = 9;
+                for (size_t i = 0, j = shape.size() - 1; i < shape.size(); j = i++) {
+                    const Vec2 a = shape[i], b = shape[j];
+                    if ((a.y > y) != (b.y > y) && x < a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
+                        inside = !inside;
+                    edge = std::min(edge, away(p, a, b));
+                }
+                const float dark = step(-0.07f, 0.07f, inside ? edge : -edge);
+                shade += (0.1f + 0.2f * step(-0.3f, -0.8f, y) + 0.08f * step(0.1f, 0.4f, y) - shade) * dark;
+            }
+            for (const auto& [a, b] : kStreaks)
+                shade += (1.f - shade) * step(0.11f, 0.02f, away(p, a, b));
+            const auto channel = [&](float tint) {
+                return uint32_t(std::clamp(shade * tint * 255, 0.f, 255.f));
+            };
+            pixels[size_t(py * kSkin + px)] = 0xff000000u | channel(0.99f) << 16 | channel(1.0f) << 8 | channel(1.03f);
+        }
+    chrome_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, kSkin, kSkin);
+    if (chrome_) {
+        SDL_UpdateTexture(chrome_, nullptr, pixels.data(), kSkin * 4);
+        SDL_SetTextureBlendMode(chrome_, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(chrome_, SDL_ScaleModeLinear);
+    }
+
+    if (table_.playfield.empty()) return;
+    SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(table_.playfield.data(), int(table_.playfield.size())), 1);
+    if (!raw) return;
+    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
+    SDL_FreeSurface(raw);
+    if (!rgba) return;
+    std::vector<std::array<uint32_t, 4>> sums(size_t(kAroundWide * kAroundTall), {0, 0, 0, 0});
+    for (int y = 0; y < rgba->h; y += 4) {
+        const uint32_t* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rgba->pixels) + y * rgba->pitch);
+        for (int x = 0; x < rgba->w; x += 4) {
+            auto& sum = sums[size_t(y * kAroundTall / rgba->h * kAroundWide + x * kAroundWide / rgba->w)];
+            sum[0] += (row[x] >> 16) & 255, sum[1] += (row[x] >> 8) & 255, sum[2] += row[x] & 255, ++sum[3];
+        }
+    }
+    SDL_FreeSurface(rgba);
+    for (const auto& sum : sums) {
+        const uint32_t n = std::max(1u, sum[3]);
+        surroundings_.push_back({Uint8(sum[0] / n), Uint8(sum[1] / n), Uint8(sum[2] / n), 255});
+    }
+}
+
+SDL_Color View::around(Vec2 at) const {
+    if (surroundings_.empty()) return {120, 100, 80, 255};
+    const float u = std::clamp((at.x - table_.left) / (table_.right - table_.left) * kAroundWide - 0.5f, 0.f,
+                               float(kAroundWide - 1));
+    const float v = std::clamp((at.y - table_.top) / (table_.bottom - table_.top) * kAroundTall - 0.5f, 0.f,
+                               float(kAroundTall - 1));
+    const int x = std::min(int(u), kAroundWide - 2), y = std::min(int(v), kAroundTall - 2);
+    const float fx = u - float(x), fy = v - float(y);
+    const auto mix = [&](auto channel) {
+        const auto at_ = [&](int i, int j) { return float(channel(surroundings_[size_t(j * kAroundWide + i)])); };
+        const float top = at_(x, y) + (at_(x + 1, y) - at_(x, y)) * fx;
+        const float bottom = at_(x, y + 1) + (at_(x + 1, y + 1) - at_(x, y + 1)) * fx;
+        const float mean = top + (bottom - top) * fy;
+        return Uint8(mean);
+    };
+    return {mix([](SDL_Color c) { return c.r; }), mix([](SDL_Color c) { return c.g; }),
+            mix([](SDL_Color c) { return c.b; }), 255};
+}
+
+void View::chrome(const Ball& ball, Uint8 alpha) {
+    constexpr int kPoints = 32;
+    constexpr float kRadius = Physics::kBallRadius;
+    const auto at = [&](float x, float y) { return map({ball.pos.x + x * kRadius, ball.pos.y + y * kRadius}); };
+
+    std::vector<SDL_Vertex> skin{{at(0, 0), {255, 255, 255, alpha}, {0.5f, 0.5f}}};
+    std::vector<int> fan;
+    for (int i = 0; i < kPoints; ++i) {
+        const float a = 6.2831853f * float(i) / kPoints, x = std::cos(a), y = std::sin(a);
+        skin.push_back({at(x, y), {255, 255, 255, alpha}, {0.5f + x * 0.49f, 0.5f + y * 0.49f}});
+        fan.insert(fan.end(), {0, 1 + i, 1 + (i + 1) % kPoints});
+    }
+    SDL_RenderGeometry(renderer_, chrome_, skin.data(), int(skin.size()), fan.data(), int(fan.size()));
+    feather(skin, fan, chrome_);
+
+    // The playfield in the mirror: nothing in the middle, strongest at the rim
+    // and on the side nearest the player.
+    std::vector<SDL_Vertex> glow;
+    std::vector<int> bands;
+    for (const float ring : {0.35f, 0.72f, 0.97f}) {
+        const int first = int(glow.size());
+        for (int i = 0; i < kPoints; ++i) {
+            const float a = 6.2831853f * float(i) / kPoints, x = std::cos(a), y = std::sin(a);
+            SDL_Color c = around({ball.pos.x + x * 110, ball.pos.y + y * 110});
+            const float low = std::clamp(0.45f + 0.75f * y, 0.12f, 1.f);  // mostly from below
+            const float strength = ring < 0.5f ? 0.f : (ring < 0.9f ? 0.22f : 0.34f) * low;
+            c.a = Uint8(float(alpha) * strength);
+            glow.push_back({at(x * ring, y * ring), c, {0, 0}});
+        }
+        if (first)
+            for (int i = 0; i < kPoints; ++i) {
+                const int a = first - kPoints + i, b = first - kPoints + (i + 1) % kPoints;
+                bands.insert(bands.end(), {a, first + i, first + (i + 1) % kPoints, a, first + (i + 1) % kPoints, b});
+            }
+    }
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(renderer_, nullptr, glow.data(), int(glow.size()), bands.data(), int(bands.size()));
+
+    // Faint scuffs that turn with the ball, so that its spin shows.
+    static constexpr float kScuffs[][4] = {  // where on the ball, and how wide
+        {0.80f, 0.00f, 0.60f, 0.17f},   {-0.48f, 0.64f, 0.60f, 0.12f},  {-0.36f, -0.48f, 0.80f, 0.09f},
+        {-0.80f, 0.00f, -0.60f, 0.17f}, {0.48f, -0.64f, -0.60f, 0.12f}, {0.36f, 0.48f, -0.80f, 0.09f},
+        {0.00f, 0.96f, -0.28f, 0.14f},  {0.00f, -0.96f, 0.28f, 0.14f}};
+    for (const auto& scuff : kScuffs) {
+        float p[3] = {0, 0, 0};
+        for (int axis = 0; axis < 3; ++axis)
+            for (int k = 0; k < 3; ++k) p[k] += scuff[axis] * ball.turned[axis][k];
+        if (p[2] <= 0.15f) continue;  // round the far side
+        disc({ball.pos.x + p[0] * kRadius * 0.85f, ball.pos.y + p[1] * kRadius * 0.85f}, kRadius * scuff[3] * p[2],
+             {120, 120, 130, Uint8(float(alpha) * 0.3f * p[2])});
+    }
+}
+
 // A round metal bar: dark at the edges, with a bright line left of the middle.
 void View::rod(float x, float top, float bottom, float half, SDL_Color base) {
     constexpr float kEdges[] = {-1, -0.7f, -0.45f, -0.15f, 0.35f, 0.7f, 1};
@@ -863,33 +1021,14 @@ void View::draw(Game& game, bool outlines) {
 
     if (physics.plungerVisible()) drawPlunger(physics, 255, game.launchPull());
 
+    auto drawShadow = [&](const Ball& ball) {
+        height_ = ball.z;
+        disc({ball.pos.x + 7, ball.pos.y + 9}, Physics::kBallRadius, {0, 0, 0, 90});
+        height_ = 0;
+    };
     auto drawBall = [&](const Ball& ball, Uint8 alpha) {
-        if (alpha == 255) {
-            height_ = ball.z;
-            disc({ball.pos.x + 7, ball.pos.y + 9}, Physics::kBallRadius, {0, 0, 0, 90});  // shadow
-        }
         height_ = ball.z + Physics::kBallRadius;
-        for (int i = 0; i < 6; ++i) {  // lighter discs towards the top left
-            const float k = i / 5.f;
-            const Uint8 shade = Uint8(95 + 160 * k);
-            const float shift = Physics::kBallRadius * 0.4f * k;
-            disc({ball.pos.x - shift, ball.pos.y - shift}, Physics::kBallRadius * (1 - 0.8f * k),
-                 {shade, shade, Uint8(shade > 245 ? 255 : shade + 10), alpha});
-        }
-        // Faint scuffs that turn with the ball, so that its spin shows.
-        static constexpr float kScuffs[][4] = {  // where on the ball, and how wide
-            {0.80f, 0.00f, 0.60f, 0.17f},  {-0.48f, 0.64f, 0.60f, 0.12f},  {-0.36f, -0.48f, 0.80f, 0.09f},
-            {-0.80f, 0.00f, -0.60f, 0.17f}, {0.48f, -0.64f, -0.60f, 0.12f}, {0.36f, 0.48f, -0.80f, 0.09f},
-            {0.00f, 0.96f, -0.28f, 0.14f},  {0.00f, -0.96f, 0.28f, 0.14f}};
-        for (const auto& scuff : kScuffs) {
-            float at[3] = {0, 0, 0};
-            for (int axis = 0; axis < 3; ++axis)
-                for (int k = 0; k < 3; ++k) at[k] += scuff[axis] * ball.turned[axis][k];
-            if (at[2] <= 0.15f) continue;  // round the far side
-            const float r = Physics::kBallRadius;
-            disc({ball.pos.x + at[0] * r * 0.85f, ball.pos.y + at[1] * r * 0.85f}, r * scuff[3] * 1.3f * at[2],
-                 {35, 36, 48, Uint8(float(alpha) * 0.65f * at[2])});
-        }
+        chrome(ball, alpha);
         height_ = 0;
     };
     // Balls waiting in the trough are under the apron, out of sight.
@@ -901,15 +1040,18 @@ void View::draw(Game& game, bool outlines) {
     };
     constexpr float kRaised = 40;  // above this the ball is over the raised artwork
     for (const Ball& ball : physics.balls())
-        if (ball.z < kRaised && !stored(ball)) drawBall(ball, 255);
+        if (ball.z < kRaised && !stored(ball)) drawShadow(ball), drawBall(ball, 255);
     if (layers_[1]) SDL_RenderCopyF(renderer_, layers_[1], nullptr, &area);
     // The plunger shows through the apron or cover over it, as the ball does.
     if (physics.plungerVisible()) drawPlunger(physics, 120, game.launchPull());
-    // A ball under a ramp or cover is drawn again, see-through, so it is never
-    // lost. Over a ball in the open this changes nothing.
-    for (const Ball& ball : physics.balls())
-        if (!stored(ball)) drawBall(ball, ball.z < kRaised ? 170 : 255);
     if (lighting_) light(game, area);
+    // The ball is drawn again over covers and lighting, so that it is always
+    // solid steel; only under a ramp is it seen through.
+    for (const Ball& ball : physics.balls()) {
+        if (stored(ball)) continue;
+        if (ball.z >= kRaised) drawShadow(ball);
+        drawBall(ball, physics.underRamp(ball) ? 170 : 255);
+    }
     flash(game);
     if (outlines)
         for (int i = 0; i < int(table_.items.size()); ++i)
