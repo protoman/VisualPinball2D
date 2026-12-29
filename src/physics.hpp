@@ -41,6 +41,12 @@ struct Flipper {
     bool engaged = false;
     int item = -1;
     float z = 0;             // height of the surface it is mounted on
+    float downSpeed = 0;     // degrees per second it drops at
+    float rate = 0;          // how fast it is turning now, building up to those
+    // The table's settings, which its script may change as it plays.
+    float returnStrength = 0.058f, rampUp = 0, mass = 1, strength = 2500;
+    float elasticity = 0.8f, falloff = 0.4f, friction = 0.6f;
+    float torqueDamping = 0.75f, dampingAngle = 6;
     Vec2 tip() const;
 };
 
@@ -100,6 +106,8 @@ public:
     // Some tables hide theirs: a coil kickback, or a launcher they model themselves.
     // Whether a ramp passes over the ball, so that it is seen through one.
     bool underRamp(const Ball& ball) const;
+    // Changes one of a flipper's settings, by the name scripts give it.
+    void tuneFlipper(int item, const std::string& name, float value);
     bool plungerVisible() const { return hasPlunger_ && plungerVisible_; }
     // Where a ball waits to be launched, if the table has such a place.
     bool hasLane() const { return hasLane_; }
@@ -124,6 +132,7 @@ private:
         int item = -1;
         float zLow = 0, zHigh = 50;  // heights it occupies
         Vec2 face{};                 // if set, only solid from the side it points to
+        float falloff = 0, friction = 0.3f;  // see Surface
     };
     // A place or line that reports the ball without deflecting it.
     struct Zone {
@@ -170,6 +179,12 @@ private:
     std::vector<std::vector<int>> floorGrid_;  // floors over each cell
     std::vector<Platform> platforms_;
     void add(Collider c) { colliders_.push_back(c); }
+    Surface surfaceOf(const Item& it) const;
+    void applySurfaces();
+    // Sloping rims in the playfield's own model, around holes and inserts.
+    std::vector<Floor> dips_;
+    std::vector<std::vector<int>> dipGrid_;
+    void rollOverDips(Ball& ball);
     void buildRamp(const Item& it, int index);
     void buildMesh(const Item& it, int index);
     void addCeiling(Vec2 a, Vec2 b, float height, int item);
@@ -186,7 +201,7 @@ private:
     void collide(Ball& ball, const Flipper& f);
     // Returns the impact speed, and sets kicked if the collider fired.
     float bounce(Ball& ball, Vec2 normal, float depth, Vec2 surface, float restitution, float kick,
-                 float threshold, bool* kicked = nullptr);
+                 float threshold, bool* kicked = nullptr, float falloff = 0, float friction = 0.3f);
     void emit(Event::Type type, int item, int ball);
 
     const Table& table_;

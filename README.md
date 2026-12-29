@@ -39,6 +39,22 @@ and high scores are kept in `saves/pinmame/` (see below).
 
 PinMAME has its own licence; parts of it do not allow selling.
 
+## Backglass and table displays
+
+A table's backglass is its `.directb2s` file, named like the table, beside it or
+in a `backglass/` folder next to `tables/`. It is shown to the right of the
+table where there is room, with its lamps and score reels; `B` hides it. Video
+clips a table plays on its own display are looked for in the same two places,
+under the names the script gives (such as `huntrx_lcd_clips/`).
+
+Displays a script drives through FlexDMD are drawn in place of the score bar,
+in lettering of our own. Many tables have theirs switched off by default.
+
+The menu's `DISPLAY: AT SIDE` moves the score or dot display above the backglass,
+so the table gets the whole height; this suits wide screens. `TATE` turns the
+picture for a monitor mounted on its side, `RIGHT` or `LEFT` according to which
+way it was turned.
+
 Music a table plays with `PlayMusic` is read from a `music` folder beside the table.
 
 Hold `V` and press `Up`/`Down` to zoom in and out, or resize or maximise the
@@ -48,7 +64,8 @@ window. Zoomed in, the view follows the ball. The zoom is remembered, and
 Keys: left/right `Shift` flippers, hold `Enter`/`Space`/`Down` and release to plunge,
 `Z` `/` `Up` nudge, `5` coin, `1` start, `R` restarts the table, `O` collision
 outlines, `L` lighting on and off. `Esc` pauses, with a menu for restarting,
-zoom, full screen, volume, lighting and choosing another table. The table list
+zoom, full screen, volume, lighting, the backglass, where the display goes, tate
+mode and choosing another table. The table list
 has an entry to quit.
 
 On a gamepad: shoulders are the flippers, `A` or d-pad down the plunger, d-pad
@@ -92,5 +109,12 @@ Any other table gets three balls and points for what the ball hits.
 - [x] Moulded 3D ramps: the ball rolls on their floors, and cannot get under
       where they run low
 - [x] Side spin from walls and flippers, and a ball seen to roll
-- [ ] Rolling friction, and the finer flipper settings scripts tune
+- [x] Rolling friction; the table's surfaces (bounce, how it fades for hard
+      hits, grip), including its physics materials
+- [x] Flipper coil and rubber settings, as the table and its script set them
+- [x] Sloped rims in the playfield's model, and model floors below it
+- [x] B2S backglasses: artwork, lamps and score reels
+- [x] FlexDMD: segment displays, and stages of boxes, text and video clips
+- [x] Display beside the table, and tate mode
+- [ ] Surface scatter, UltraDMD, FlexDMD animations, backglass animations
 - [ ] Recalbox / Pi 3 (32-bit ARM) build

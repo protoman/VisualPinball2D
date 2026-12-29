@@ -391,6 +391,236 @@ Object& romController() {
     return controller;
 }
 
+// Where the script's backglass calls go; null when the table has no backglass.
+BackglassState* backglassState = nullptr;
+// Whether to offer the script the server. Not on tables of a machine's program:
+// their script would take it for the machine, and their lamps are read from the
+// program anyway.
+bool backglassServed = false;
+
+// "B2S.Server", the backglass server. Lamps are numbered; the named calls stand
+// for fixed numbers.
+Object& backglassServer() {
+    static Object server;
+    static const bool ready = [] {
+        server.method("b2ssetdata", [](const Args& a, VARIANT*) {
+            if (backglassState && !a.empty()) backglassState->data[number(a, 0)] = a.size() > 1 ? number(a, 1) : 1;
+        });
+        const std::pair<const char*, int> fixed[] = {
+            {"b2ssetcredits", 29}, {"b2ssetplayerup", 30}, {"b2ssetcanplay", 31}, {"b2ssetballinplay", 32},
+            {"b2ssettilt", 33},    {"b2ssetmatch", 34},    {"b2ssetgameover", 35}, {"b2ssetshootagain", 36}};
+        for (const auto& [name, id] : fixed)
+            server.method(name, [id = id](const Args& a, VARIANT*) {
+                if (backglassState) backglassState->data[id] = a.empty() ? 1 : number(a, 0);
+            });
+        const auto score = [](int player, const Args& a, size_t i) {
+            if (backglassState && i < a.size()) backglassState->scores[player] = long(toNumber(a[i]));
+        };
+        server.method("b2ssetscoreplayer", [score](const Args& a, VARIANT*) { score(number(a, 0), a, 1); });
+        for (int player = 1; player <= 6; ++player) {
+            const std::string n = std::to_string(player);
+            server.method("b2ssetscoreplayer" + n,
+                          [score, player](const Args& a, VARIANT*) { score(player, a, 0); });
+            server.method("b2ssetscorerolloverplayer" + n, [player](const Args& a, VARIANT*) {
+                if (backglassState) backglassState->data[24 + player] = number(a, 0);
+            });
+        }
+        return true;
+    }();
+    (void)ready;
+    return server;
+}
+
+// "FlexDMD.FlexDMD": what a script puts on it is kept in FlexScreen and
+// FlexActor for the window to draw. Everything here lasts until the next game.
+struct FlexThing {
+    Object object;
+    FlexActor own;
+    FlexActor* actor = &own;  // the stage's is its screen's
+};
+struct FlexDevice {
+    Object object;
+    FlexScreen screen;
+    FlexThing stage;
+};
+struct Flex {
+    std::vector<std::unique_ptr<FlexDevice>> devices;
+    std::vector<std::unique_ptr<FlexThing>> things;
+    static constexpr size_t kMost = 4000;
+} flex;
+
+FlexThing* flexThing(const VARIANT& v) {
+    VARIANT value;
+    VariantInit(&value);
+    FlexThing* found = nullptr;
+    if (SUCCEEDED(VariantCopyInd(&value, const_cast<VARIANT*>(&v))) && V_VT(&value) == VT_DISPATCH) {
+        for (auto& t : flex.things)
+            if (static_cast<IDispatch*>(&t->object) == V_DISPATCH(&value)) found = t.get();
+    }
+    VariantClear(&value);
+    return found;
+}
+
+template <class T>
+void flexNumber(Object& o, const char* name, T& field) {
+    o.property(
+        name, [&field](VARIANT* out) { setNumber(out, double(field)); },
+        [&field](const VARIANT& v) {
+            field = std::is_same_v<T, bool> ? T(toNumber(v) != 0) : T(int64_t(toNumber(v)));
+        });
+}
+
+void setUpThing(FlexThing& t) {
+    Object& o = t.object;
+    FlexActor& a = *t.actor;
+    flexNumber(o, "x", a.x);
+    flexNumber(o, "y", a.y);
+    flexNumber(o, "width", a.width);
+    flexNumber(o, "height", a.height);
+    flexNumber(o, "visible", a.visible);
+    flexNumber(o, "fill", a.fill);
+    flexNumber(o, "loop", a.loop);
+    flexNumber(o, "thickness", a.thickness);
+    flexNumber(o, "fillcolor", a.fillColor);
+    flexNumber(o, "bordercolor", a.borderColor);
+    o.property(
+        "text", [&a](VARIANT* out) { setString(out, widened(a.text).c_str()); },
+        [&a](const VARIANT& v) { a.text = argument({v}, 0).substr(0, 200); });
+    // A label takes its looks from a font object.
+    o.property(
+        "font", [](VARIANT* out) { setLong(out, 0); },
+        [&a](const VARIANT& v) {
+            if (const FlexThing* font = flexThing(v)) {
+                a.fontWidth = font->own.fontWidth, a.fontHeight = font->own.fontHeight;
+                a.color = font->own.color, a.borderColor = font->own.borderColor, a.outline = font->own.outline;
+            }
+        });
+    o.method("setposition", [&a](const Args& v, VARIANT*) {
+        if (v.size() > 1) a.x = float(toNumber(v[0])), a.y = float(toNumber(v[1])), a.align = 0;
+    });
+    o.method("setalignedposition", [&a](const Args& v, VARIANT*) {
+        if (v.size() > 2)
+            a.x = float(toNumber(v[0])), a.y = float(toNumber(v[1])), a.align = std::clamp(number(v, 2), 0, 8);
+    });
+    o.method("setbounds", [&a](const Args& v, VARIANT*) {
+        if (v.size() > 3)
+            a.x = float(toNumber(v[0])), a.y = float(toNumber(v[1])), a.width = float(toNumber(v[2])),
+            a.height = float(toNumber(v[3])), a.align = 0;
+    });
+    o.method("addactor", [&a](const Args& v, VARIANT*) {
+        const FlexThing* child = v.empty() ? nullptr : flexThing(v[0]);
+        if (child && child->actor != &a && a.children.size() < 500) a.children.push_back(child->actor);
+    });
+    o.method("removeall", [&a](const Args&, VARIANT*) { a.children.clear(); });
+    o.method("removeactor", [&a](const Args& v, VARIANT*) {
+        if (const FlexThing* child = v.empty() ? nullptr : flexThing(v[0]))
+            a.children.erase(std::remove(a.children.begin(), a.children.end(), child->actor), a.children.end());
+    });
+    // By name, anywhere below this one.
+    for (const char* get : {"getlabel", "getgroup", "getframe", "getimage", "getvideo"})
+        o.method(get, [&a](const Args& v, VARIANT* out) {
+            const std::string name = lower(argument(v, 0));
+            for (auto& other : flex.things) {
+                if (lower(other->actor->name) != name) continue;
+                std::vector<const FlexActor*> look{&a};
+                for (size_t i = 0; i < look.size() && i < Flex::kMost; ++i) {
+                    if (look[i] == other->actor) return giveObject(other->object, out);
+                    look.insert(look.end(), look[i]->children.begin(), look[i]->children.end());
+                }
+            }
+            setLong(out, 0);
+        });
+}
+
+FlexThing* newThing(FlexActor::Kind kind, const std::string& name, VARIANT* out) {
+    if (flex.things.size() >= Flex::kMost) {
+        setLong(out, 0);
+        return nullptr;
+    }
+    flex.things.push_back(std::make_unique<FlexThing>());
+    FlexThing& t = *flex.things.back();
+    t.own.kind = kind;
+    t.own.name = name;
+    setUpThing(t);
+    giveObject(t.object, out);
+    return &t;
+}
+
+Object* newFlexDevice() {
+    if (flex.devices.size() >= 8) return nullptr;
+    flex.devices.push_back(std::make_unique<FlexDevice>());
+    FlexDevice& d = *flex.devices.back();
+    FlexScreen& s = d.screen;
+    d.stage.actor = &s.stage;
+    setUpThing(d.stage);
+    flexNumber(d.object, "show", s.show);
+    flexNumber(d.object, "run", s.run);
+    flexNumber(d.object, "width", s.width);
+    flexNumber(d.object, "height", s.height);
+    flexNumber(d.object, "color", s.color);
+    d.object.property("stage", [&d](VARIANT* out) { giveObject(d.stage.object, out); });
+    d.object.property(
+        "segments", [](VARIANT* out) { setLong(out, 0); },
+        [&s](const VARIANT& v) {
+            VARIANT value;
+            VariantInit(&value);
+            if (SUCCEEDED(VariantCopyInd(&value, const_cast<VARIANT*>(&v))) &&
+                V_VT(&value) == (VT_ARRAY | VT_VARIANT)) {
+                LONG low = 0, high = -1;
+                SafeArrayGetLBound(V_ARRAY(&value), 1, &low);
+                SafeArrayGetUBound(V_ARRAY(&value), 1, &high);
+                s.segments.clear();
+                for (LONG i = low; i <= high && s.segments.size() < 64; ++i) {
+                    VARIANT one;
+                    VariantInit(&one);
+                    SafeArrayGetElement(V_ARRAY(&value), &i, &one);
+                    s.segments.push_back(uint16_t(int64_t(toNumber(one))));
+                    VariantClear(&one);
+                }
+            }
+            VariantClear(&value);
+        });
+    d.object.method("newgroup", [](const Args& a, VARIANT* out) {
+        newThing(FlexActor::Kind::Group, argument(a, 0), out);
+    });
+    d.object.method("newframe", [](const Args& a, VARIANT* out) {
+        newThing(FlexActor::Kind::Frame, argument(a, 0), out);
+    });
+    for (const char* kind : {"newvideo", "newimage"})
+        d.object.method(kind, [](const Args& a, VARIANT* out) {
+            if (FlexThing* t = newThing(FlexActor::Kind::Video, argument(a, 0), out))
+                t->own.file = argument(a, 1);
+        });
+    // NewFont(file, colour, outline colour, outline width). Only the size of
+    // the letters is taken from the name, as in "f14by26".
+    d.object.method("newfont", [](const Args& a, VARIANT* out) {
+        FlexThing* t = newThing(FlexActor::Kind::Label, {}, out);
+        if (!t) return;
+        const std::string file = lower(argument(a, 0));
+        const size_t by = file.rfind("by");
+        if (by != std::string::npos && by > 0) {
+            size_t from = by;
+            while (from > 0 && std::isdigit(static_cast<unsigned char>(file[from - 1]))) --from;
+            const int wide = std::atoi(file.c_str() + from), high = std::atoi(file.c_str() + by + 2);
+            if (wide > 0 && wide < 100 && high > 0 && high < 100) t->own.fontWidth = wide, t->own.fontHeight = high;
+        }
+        if (a.size() > 1) t->own.color = uint32_t(toNumber(a[1]));
+        if (a.size() > 2) t->own.borderColor = uint32_t(toNumber(a[2]));
+        if (a.size() > 3) t->own.outline = float(std::clamp(number(a, 3), 0, 4));
+    });
+    d.object.method("newlabel", [](const Args& a, VARIANT* out) {
+        FlexThing* t = newThing(FlexActor::Kind::Label, argument(a, 0), out);
+        if (!t) return;
+        if (const FlexThing* font = a.size() > 1 ? flexThing(a[1]) : nullptr) {
+            t->own.fontWidth = font->own.fontWidth, t->own.fontHeight = font->own.fontHeight;
+            t->own.color = font->own.color, t->own.borderColor = font->own.borderColor;
+            t->own.outline = font->own.outline;
+        }
+        t->own.text = argument(a, 2).substr(0, 200);
+    });
+    return &d.object;
+}
+
 HRESULT createStandIn(const WCHAR* progid, IClassFactory*, IUnknown** out) {
     static Object files, stream;
     static const bool ready = [] {
@@ -441,6 +671,16 @@ HRESULT createStandIn(const WCHAR* progid, IClassFactory*, IUnknown** out) {
     }();
     if (!romGame.empty() && lower(narrow(progid)) == "vpinmame.controller") {
         *out = static_cast<IDispatch*>(&romController());
+        return S_OK;
+    }
+    if (lower(narrow(progid)) == "flexdmd.flexdmd") {
+        Object* const device = newFlexDevice();
+        if (!device) return CLASS_E_CLASSNOTAVAILABLE;
+        *out = static_cast<IDispatch*>(device);
+        return S_OK;
+    }
+    if (backglassServed && lower(narrow(progid)) == "b2s.server") {
+        *out = static_cast<IDispatch*>(&backglassServer());
         return S_OK;
     }
     if (!ready || lower(narrow(progid)) != "scripting.filesystemobject") return CLASS_E_CLASSNOTAVAILABLE;
@@ -750,7 +990,24 @@ struct Game::Script : public IActiveScriptSite {
                 o.property("endangle", [&item](VARIANT* out) { setNumber(out, item.endAngle); });
                 o.property("length", [&item](VARIANT* out) { setNumber(out, item.length); });
                 // Settings of VPinball's flipper that table scripts read back.
-                o.preset("return", 0.06);
+                // Settings of VPinball's flipper, which scripts tune as they play.
+                for (const auto& [name, start] : {std::pair<const char*, float Flipper::*>{"return", &Flipper::returnStrength},
+                                                   {"rampup", &Flipper::rampUp},
+                                                   {"mass", &Flipper::mass},
+                                                   {"elasticity", &Flipper::elasticity},
+                                                   {"elasticityfalloff", &Flipper::falloff},
+                                                   {"friction", &Flipper::friction},
+                                                   {"eostorque", &Flipper::torqueDamping},
+                                                   {"eostorqueangle", &Flipper::dampingAngle}})
+                    o.property(
+                        name,
+                        [this, index, start = start](VARIANT* out) {
+                            for (const Flipper& f : physics.flippers())
+                                if (f.item == index) setNumber(out, f.*start);
+                        },
+                        [this, index, name = std::string(name)](const VARIANT& v) {
+                            physics.tuneFlipper(index, name, float(toNumber(v)));
+                        });
                 o.property(
                     "strength", [&e, &item](VARIANT* out) { setNumber(out, e.strength > 0 ? e.strength : item.strength); },
                     // Scripts lower it for the start of a stroke; the full value is what counts.
@@ -758,11 +1015,6 @@ struct Game::Script : public IActiveScriptSite {
                         e.strength = std::max(e.strength, float(toNumber(v)));
                         physics.setFlipperStrength(index, e.strength);
                     });
-                o.preset("elasticity", 0.8);
-                o.preset("elasticityfalloff", 0.43);
-                o.preset("eostorque", 0.75);
-                o.preset("eostorqueangle", 6);
-                o.preset("rampup", 0);
                 o.property("currentangle", [this, index](VARIANT* out) {
                     for (const Flipper& f : physics.flippers())
                         if (f.item == index) setNumber(out, f.angle);
@@ -1052,7 +1304,16 @@ struct Game::Script : public IActiveScriptSite {
             VariantClear(&s);
             std::string text = readScript(name, table.directory);
             // Enough of controller.vbs for tables without cabinet hardware.
-            if (text.empty() && lower(name) == "controller.vbs") text = kControllerStandIn;
+            if (text.empty() && lower(name) == "controller.vbs") {
+                text = kControllerStandIn;
+                // With a backglass to show, loading an original table's cabinet
+                // support connects it, as the real helper script does.
+                if (backglassServed) {
+                    const std::string empty = "Sub LoadEM\nEnd Sub";
+                    text.replace(text.find(empty), empty.size(),
+                                 "Sub LoadEM\n  B2SOn = True\n  Set Controller = CreateObject(\"B2S.Server\")\nEnd Sub");
+                }
+            }
             if (text.empty() && reported.insert("missing " + name).second)
                 std::fprintf(stderr, "helper script %s not found (see tools/get-scripts.sh)\n", name.c_str());
             setString(out, wide(text).c_str());
@@ -1209,7 +1470,7 @@ struct Game::Script : public IActiveScriptSite {
     }
 };
 
-Game::Game(const Table& table, bool useScript, std::string saveFile)
+Game::Game(const Table& table, bool useScript, std::string saveFile, bool backglass)
     : table_(table), saveFile_(std::move(saveFile)) {
     if (!saveFile_.empty()) save_.load(saveFile_);
     saved_ = save_.text();
@@ -1218,12 +1479,15 @@ Game::Game(const Table& table, bool useScript, std::string saveFile)
     const bool scripted = useScript && table.script.find_first_not_of(" \t\r\n") != std::string::npos;
     physics_ = std::make_unique<Physics>(table, scripted);
     if (!scripted) return;
+    backglassState = backglass ? &backglass_ : nullptr;
     houseRules_ = !hasOwnGame(table.script);
     glf_ = lower(table.script).find("glf_gamestarted") != std::string::npos;
     rom::stop();
     romStarted = false;
     romWanted.clear();
     romGame = romName(table.script);
+    flex = {};  // the last game's scripts are gone
+    backglassServed = backglass && !rom::available(romGame) && lower(table.script).find("loadvpm") == std::string::npos;
     if (!rom::available(romGame)) romGame.clear();
     script_ = std::make_unique<Script>(table, *physics_);
     script_->values = &save_.values;
@@ -1242,6 +1506,8 @@ Game::~Game() {
         if (script_) script_->fire(table_.name + "_Exit");  // where many tables save
         persist();
     }
+    backglassState = nullptr;
+    backglassServed = false;
     rom::stop();
 }
 
@@ -1564,6 +1830,19 @@ std::vector<SoundRequest> Game::takeSounds() {
 bool Game::romRunning() const { return rom::running(); }
 
 void Game::pause(bool on) { rom::pause(on); }
+
+// The display the script is showing: one with things on its stage, or else one
+// with segments lit.
+const FlexScreen* Game::screen() const {
+    const FlexScreen* lit = nullptr;
+    for (const auto& d : flex.devices) {
+        const FlexScreen& s = d->screen;
+        if (!script_ || !s.show || !s.run) continue;
+        if (!s.stage.children.empty()) return &s;
+        if (std::any_of(s.segments.begin(), s.segments.end(), [](uint16_t bits) { return bits != 0; })) lit = &s;
+    }
+    return lit;
+}
 
 std::vector<std::string> Game::display() const {
     if (rom::running()) return {};  // it has its own display

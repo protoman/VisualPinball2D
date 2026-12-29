@@ -23,6 +23,7 @@ namespace {
 
 std::string romFolder, stateFolder;
 bool started = false;
+Steadier steadier;
 
 // The emulator calls from its own thread.
 std::mutex lock;
@@ -184,6 +185,7 @@ bool run(const std::string& game) {
         digits.clear();
         digitsChanged = false;
     }
+    steadier.clear();
     started = PinmameRun(game.c_str()) == PINMAME_STATUS_OK;
     if (!started) return false;
     // The machine starts on a thread of its own, and would forget switches set
@@ -226,6 +228,7 @@ int getSwitch(int number) { return started ? PinmameGetSwitch(number) : 0; }
 int solenoid(int number) { return started ? PinmameGetSolenoid(number) : 0; }
 int lamp(int number) { return started ? PinmameGetLamp(number) : 0; }
 int mech(int number) { return started ? PinmameGetMech(number) : 0; }
+int gi(int number) { return started ? PinmameGetGI(number) : 0; }
 int dip(int bank) { return started ? PinmameGetDIP(bank) : 0; }
 void setDip(int bank, int value) { if (started) PinmameSetDIP(bank, value); }
 void setSolMask(int low, int mask) { PinmameSetSolenoidMask(low, uint32_t(mask)); }
@@ -235,7 +238,9 @@ Changes changedSolenoids() {
     const int count = s.empty() ? 0 : PinmameGetChangedSolenoids(s.data());
     Changes result;
     for (int i = 0; i < count; ++i) result.emplace_back(s[size_t(i)].solNo, s[size_t(i)].state);
-    return result;
+    if (!started) return result;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return steadier.filter(result, long(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
 }
 Changes changedLamps() {
     std::vector<PinmameLampState> s(started ? size_t(PinmameGetMaxLamps()) : 0);
@@ -288,6 +293,7 @@ int getSwitch(int) { return 0; }
 int solenoid(int) { return 0; }
 int lamp(int) { return 0; }
 int mech(int) { return 0; }
+int gi(int) { return 0; }
 int dip(int) { return 0; }
 void setDip(int, int) {}
 void setSolMask(int, int) {}

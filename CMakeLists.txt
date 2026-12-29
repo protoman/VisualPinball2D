@@ -85,7 +85,7 @@ target_compile_definitions(game PRIVATE __LIBWINEVBS__ WINE_UNICODE_NATIVE NOMIN
 target_compile_options(game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(game PUBLIC core rom PRIVATE winevbs m)
 
-add_executable(vxpinball src/main.cpp src/view.cpp src/scene.cpp src/audio.cpp)
+add_executable(vxpinball src/main.cpp src/view.cpp src/scene.cpp src/audio.cpp src/backglass.cpp src/dmd.cpp)
 target_link_libraries(vxpinball PRIVATE game PkgConfig::SDL)
 target_compile_options(vxpinball PRIVATE -Wall -Wextra)
 

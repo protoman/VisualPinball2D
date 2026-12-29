@@ -101,7 +101,7 @@ std::vector<T> inflate(const uint8_t* data, size_t size, size_t count) {
     return out;
 }
 
-Material parseMaterial(const Record& record, std::string& name) {
+Material parseMaterial(const Record& record, std::string& name, Surface& surface) {
     const std::vector<uint8_t> nested(record.data, record.data + record.size);
     Reader reader(nested, 0);
     Record r;
@@ -113,6 +113,9 @@ Material parseMaterial(const Record& record, std::string& name) {
         else if (r.is("BASE")) m.color = uint32_t(r.i32());
         else if (r.is("OPAC")) opacity = r.f32();
         else if (r.is("EOPA")) translucent = r.i32() != 0;
+        else if (r.is("ELAS")) surface.elasticity = r.f32();
+        else if (r.is("ELFO")) surface.falloff = r.f32();
+        else if (r.is("FRIC")) surface.friction = r.f32();
         else if (r.is("ENDB")) break;
     }
     if (translucent) m.opacity = opacity;
@@ -212,6 +215,14 @@ Item parseItem(const std::vector<uint8_t>& d) {
         else if (r.is("COL2")) item.color2 = uint32_t(r.i32());
         else if (r.is("BWTH") && item.type == ItemType::Light) item.intensity = r.f32();
         else if (r.is("ELAS")) item.elasticity = r.f32();
+        else if (r.is("ELFO")) item.falloff = r.f32();
+        else if (r.is("WFCT") || r.is("RFCT") || r.is("FRIC")) item.friction = r.f32();
+        else if (r.is("MAPH") && r.size > 4) item.physicsMaterial = r.str();
+        else if (r.is("OVPH")) item.ownPhysics = r.i32() != 0;
+        else if (r.is("FRTN")) item.returnStrength = r.f32();
+        else if (r.is("RPUP")) item.rampUp = r.f32();
+        else if (r.is("TODA")) item.torqueDamping = r.f32();
+        else if (r.is("TDAA")) item.dampingAngle = r.f32();
         else if (r.is("ADDB")) item.additive = r.i32() != 0;
         else if (r.is("TYPE") && item.type == ItemType::Kicker) item.unseen = r.i32() == 0;
         else if (r.is("TWWA")) item.twoWay = r.i32() != 0;
@@ -340,8 +351,24 @@ Table loadTable(const std::string& path) {
         }
         else if (r.is("MATR")) {
             std::string name;
-            const Material m = parseMaterial(r, name);
+            Surface surface;
+            const Material m = parseMaterial(r, name, surface);
             table.materials[name] = m;
+            table.surfaces[name] = surface;
+        }
+        else if (r.is("PHMA")) {
+            // The older list of physics materials: a name, then four numbers.
+            constexpr size_t kEntry = 48, kValues = 32;
+            for (size_t at = 0; at + kEntry <= r.size; at += kEntry) {
+                const uint8_t* e = r.data + at;
+                Surface surface;
+                std::memcpy(&surface.elasticity, e + kValues, 4);
+                std::memcpy(&surface.falloff, e + kValues + 4, 4);
+                std::memcpy(&surface.friction, e + kValues + 8, 4);
+                // Newer files leave rubbish here; theirs are in the MATR records.
+                if (surface.elasticity > 0.001f && surface.elasticity < 10)
+                    table.surfaces.emplace(std::string(e, std::find(e, e + kValues, 0)), surface);
+            }
         }
         else if (r.is("ENDB")) break;
     }

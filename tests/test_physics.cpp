@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include "physics.hpp"
+#include "rom.hpp"
 
 static int failures = 0;
 #define CHECK(x) \
@@ -369,6 +370,89 @@ int main() {
         for (int ms = 0; ms < 30000; ++ms) p.step();
         CHECK(p.balls().size() == 1 && std::fabs(p.ball().pos.x - 500) < 40 && std::fabs(p.ball().pos.y - 505) < 40);
         CHECK(p.ball().searches == 0);
+    }
+
+    {  // elasticity falloff: a harder hit keeps less of its speed
+        const auto rebound = [](float falloff, float speed) {
+            Table t = emptyTable();
+            t.slope = 0;
+            Item band;
+            band.type = ItemType::Rubber;
+            band.heightTop = 30, band.widthEnd = 10;
+            band.elasticity = 0.85f, band.falloff = falloff, band.ownPhysics = true;
+            for (const Vec2 at : {Vec2{100, 1000}, Vec2{900, 1000}, Vec2{900, 1040}, Vec2{100, 1040}}) {
+                ControlPoint point;
+                point.pos = at;
+                band.points.push_back(point);
+            }
+            t.items = {band};
+            Physics p(t);
+            Ball ball = p.ball();
+            ball.pos = {500, 960};
+            ball.vel = {0, speed};
+            p.setBall(ball);
+            for (int i = 0; i < 100 && p.ball().vel.y > 0; ++i) p.step();
+            return -p.ball().vel.y / speed;
+        };
+        CHECK(rebound(0.4f, 3000) < rebound(0.4f, 500) - 0.1f);
+        CHECK(std::fabs(rebound(0, 3000) - rebound(0, 500)) < 0.05f);
+    }
+    {  // a physics material takes the place of an item's own surface
+        Table t = emptyTable();
+        t.surfaces["soft"] = {0.05f, 0, 0};
+        Item wall;
+        wall.type = ItemType::Wall;
+        wall.heightTop = 50;
+        wall.elasticity = 0.3f, wall.physicsMaterial = "soft";
+        for (const Vec2 at : {Vec2{100, 1000}, Vec2{900, 1000}, Vec2{900, 1040}, Vec2{100, 1040}}) {
+            ControlPoint point;
+            point.pos = at;
+            wall.points.push_back(point);
+        }
+        t.items = {wall};
+        Physics p(t);
+        Ball ball = p.ball();
+        ball.pos = {500, 960};
+        ball.vel = {0, 1000};
+        p.setBall(ball);
+        float up = 0;
+        for (int i = 0; i < 60; ++i) p.step(), up = std::min(up, p.ball().vel.y);
+        CHECK(up > -100);
+    }
+    {  // rolling friction slows a ball on a level table
+        Table t = emptyTable();
+        t.slope = 0;
+        Physics p(t);
+        Ball ball = p.ball();
+        ball.pos = {200, 500};
+        ball.vel = {400, 0};
+        p.setBall(ball);
+        run(p, 1);
+        CHECK(p.ball().vel.x < 400 * std::exp(-0.15f) - 60);
+    }
+    {  // a coil that ramps up moves the flipper later, and scripts can tune it
+        Table t = emptyTable();
+        t.items = {flipper()};
+        Physics sharp(t), gradual(t);
+        gradual.tuneFlipper(0, "rampup", 4);
+        sharp.setFlippers(true, true);
+        gradual.setFlippers(true, true);
+        run(sharp, 0.012f);
+        run(gradual, 0.012f);
+        CHECK(std::fabs(gradual.flippers()[0].angle - 120) < std::fabs(sharp.flippers()[0].angle - 120) - 3);
+        run(gradual, 0.2f);
+        CHECK(std::fabs(gradual.flippers()[0].angle - 70) < 0.5f);
+    }
+
+    {  // a pulsed coil of a machine's own board stays on between the pulses
+        rom::Steadier s;
+        CHECK((s.filter({{51, 1}}, 0) == rom::Changes{{51, 1}}));
+        CHECK(s.filter({{51, 0}}, 16).empty());
+        CHECK(s.filter({{51, 1}}, 200).empty());
+        CHECK(s.filter({{51, 0}}, 216).empty());
+        CHECK(s.filter({}, 400).empty());
+        CHECK((s.filter({}, 470) == rom::Changes{{51, 0}}));
+        CHECK((s.filter({{46, 1}, {46, 0}}, 500) == rom::Changes{{46, 1}, {46, 0}}));  // flippers as they come
     }
 
     return failures ? 1 : 0;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
 #include "view.hpp"
+#include "screen.hpp"
 #include "rom.hpp"
 #include <map>
 #include "font.hpp"
@@ -435,7 +436,7 @@ void View::repaint(const Game& game) {
         }
         SDL_RenderSetClipRect(renderer_, nullptr);
     }
-    SDL_SetRenderTarget(renderer_, nullptr);
+    SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = offsetX;
     offsetY_ = offsetY;
@@ -478,7 +479,7 @@ void View::cacheLayers(const Game& game, int width, int height) {
         paint(game, i, nullptr);
     }
     stale_.clear();
-    SDL_SetRenderTarget(renderer_, nullptr);
+    SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = offsetX;
     offsetY_ = offsetY;
@@ -834,7 +835,7 @@ void View::light(Game& game, const SDL_FRect& area) {
                                game.brightness(i);
         radial(it->center, circle(it->center, reach), lampColor(full, strength), lampColor(edge, strength));
     }
-    SDL_SetRenderTarget(renderer_, nullptr);
+    SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = x;
     offsetY_ = y;
@@ -868,7 +869,9 @@ void View::light(Game& game, const SDL_FRect& area) {
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 }
 
-float View::barHeight(int height) const { return std::max(32.f, height / (matrix_ ? 9.f : 22.f)); }
+float View::barHeight(int height) const {
+    return std::max(32.f, height / (screenShown_ == 2 ? 6.f : matrix_ || screenShown_ ? 9.f : 22.f));
+}
 
 // The dot matrix display, in the orange of the real ones.
 void View::dotMatrix(float width, float height) {
@@ -894,7 +897,15 @@ void View::dotMatrix(float width, float height) {
 float View::tableHeight() const { return std::max(1.f, table_.bottom - table_.top) * kTilt + kHeadroom; }
 
 float View::wholeWidth(int height) const {
-    return std::max(1.f, table_.right - table_.left) * (height - barHeight(height)) / tableHeight();
+    const float bar = beside_ ? 0 : barHeight(height);
+    return std::max(1.f, table_.right - table_.left) * (height - bar) / tableHeight();
+}
+
+float View::panelWidth(int height) const {
+    const float table = wholeWidth(height);
+    const float bar = beside_ ? 0 : barHeight(height);
+    const float art = panel_ ? std::min(table, (height - bar) * panel_->aspect()) : 0;
+    return std::floor(beside_ ? std::max(art, table * 0.8f) : art);
 }
 
 // Moves the camera towards the ball furthest down the table, the one that needs
@@ -946,10 +957,41 @@ void View::follow(const Physics& physics, float seen) {
 void View::draw(Game& game, bool outlines) {
     const Physics& physics = game.physics();
     int w = 0, h = 0;
-    SDL_GetRendererOutputSize(renderer_, &w, &h);
+    screen::size(renderer_, &w, &h);
+    // Drawn first, as that is done in a texture of its own.
+    const FlexScreen* const flex = game.screen();
+    screenShown_ = !flex ? 0 : flex->stage.children.empty() ? 1 : 2;
+    if (flex && !dmd_) dmd_ = std::make_unique<DmdView>(renderer_, table_.directory);
+    SDL_Texture* const shown = flex ? dmd_->draw(*flex) : nullptr;
+    // In the middle of the space, as large as it goes without changing shape.
+    const auto display = [&](float wide, float high) {
+        if (!shown) {
+            scoreBar(game.display(), wide, high);
+            if (game.romRunning()) dotMatrix(wide, high);
+            return;
+        }
+        SDL_SetRenderDrawColor(renderer_, 12, 12, 16, 255);
+        const SDL_FRect back{0, 0, wide, high};
+        SDL_RenderFillRectF(renderer_, &back);
+        int across = 1, down = 1;
+        SDL_QueryTexture(shown, nullptr, nullptr, &across, &down);
+        const float scale = std::min(wide / float(across), high / float(down));
+        const SDL_FRect to{(wide - float(across) * scale) / 2, (high - float(down) * scale) / 2,
+                           float(across) * scale, float(down) * scale};
+        SDL_RenderCopyF(renderer_, shown, nullptr, &to);
+    };
     const float tw = std::max(1.f, table_.right - table_.left);
     const float th = tableHeight();
-    const float bar = barHeight(h);  // score display above the table
+    // The backglass takes what the table leaves, or nothing if that is too
+    // little to make anything out.
+    const float wanted = panelWidth(h);
+    float side = std::floor(std::clamp(w - wholeWidth(h) * std::max(1.f, zoom_), 0.f, wanted));
+    if (side < wanted * 0.4f) side = 0;
+    const int full = w;
+    w -= int(side);
+    // With no room beside the table the score display stays above it.
+    const bool beside = beside_ && side > 0;
+    const float bar = beside ? 0 : barHeight(h);
     const float fit = (h - bar) / th;
     scale_ = zoom_ > 1 ? fit * zoom_ : std::min(w / tw, fit);
     offsetX_ = (w - tw * scale_) / 2;
@@ -1056,8 +1098,22 @@ void View::draw(Game& game, bool outlines) {
     if (outlines)
         for (int i = 0; i < int(table_.items.size()); ++i)
             if (!physics.dropped(i)) item(table_.items[size_t(i)]);
-    scoreBar(game.display(), float(w), bar);
-    if (game.romRunning()) dotMatrix(float(w), bar);
+    if (!beside) display(float(w), bar);
+    if (side <= 0) return;
+    const SDL_FRect column{float(w), 0, side, float(h)};  // over what a zoomed table put there
+    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+    SDL_RenderFillRectF(renderer_, &column);
+    float top = bar;
+    if (beside) {
+        const float high = std::floor(side * (screenShown_ == 2 ? float(flex->height) / float(std::max(1, flex->width))
+                                                                : game.romRunning() ? 0.28f : 0.3f));
+        const SDL_Rect screenful{full - int(side), 0, int(side), int(high)};
+        SDL_RenderSetViewport(renderer_, &screenful);
+        display(side, high);
+        SDL_RenderSetViewport(renderer_, nullptr);
+        top = high;
+    }
+    if (panel_) panel_->draw(game.backglass(), {float(full) - side, top, side, h - top});
 }
 
 void View::scoreBar(const std::vector<std::string>& lines, float width, float height) {

@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "flex.hpp"
 #include "physics.hpp"
 #include "table.hpp"
 
@@ -27,6 +28,12 @@ struct SoundRequest {
     bool music = false;     // the music file, not a sound; no name sets its volume
 };
 
+// What a script tells its backglass, by number.
+struct BackglassState {
+    std::map<int, int> data;     // lamps and the like
+    std::map<int, long> scores;  // by player, from 1
+};
+
 struct Look { float opacity = -1, glow = 0; };  // opacity below 0: as the table has it
 struct Flash { float strength = 0; uint32_t color = 0; };
 
@@ -34,7 +41,8 @@ class Game {
 public:
     // Plays without a script if the table has none or useScript is false.
     // What the table saves is kept in saveFile; nowhere if it is empty.
-    explicit Game(const Table& table, bool useScript = true, std::string saveFile = {});
+    explicit Game(const Table& table, bool useScript = true, std::string saveFile = {},
+                  bool backglass = false);  // the table has one to show
     ~Game();
     void step();  // one Physics::kStep
     void key(Key key, bool down);
@@ -42,6 +50,8 @@ public:
 
     std::vector<SoundRequest> takeSounds();
     void musicEnded();  // tells the script its music is over
+    const BackglassState& backglass() const { return backglass_; }
+    const FlexScreen* screen() const;  // the script's own display, or null
     bool romRunning() const;  // PinMAME is running the machine's program
     void pause(bool on);
     // Lines for the score display.
@@ -93,6 +103,7 @@ private:
     void send(Key key, bool down);
 
     const Table& table_;
+    BackglassState backglass_;
     bool glf_ = false;
     int sinceStatus_ = 0;
     std::string status_, played_;  // score line of a GLF table, now and last in play

@@ -12,10 +12,12 @@
 #include <string>
 #include <vector>
 #include "audio.hpp"
+#include "backglass.hpp"
 #include "font.hpp"
 #include "game.hpp"
 #include "gamepad.hpp"
 #include "rom.hpp"
+#include "screen.hpp"
 #include "table.hpp"
 #include "view.hpp"
 
@@ -27,6 +29,8 @@ struct Options {
     bool useScript = true, mute = false, unlit = false, started = false;
     int warmup = 0;  // milliseconds to simulate before the first frame
     bool paused = false;  // with the menu up
+    bool beside = false;  // display beside the table
+    int turn = -1;        // for tate mode; below 0: as remembered
     std::string saves;    // folder for what tables remember; empty keeps nothing
 };
 
@@ -46,7 +50,8 @@ void loading(SDL_Renderer* renderer, const std::string& name, const char* stage,
     constexpr int kSteps = 3;
     SDL_PumpEvents();  // or the desktop may think the program has hung
     int w = 0, h = 0;
-    SDL_GetRendererOutputSize(renderer, &w, &h);
+    screen::begin(renderer);
+    screen::size(renderer, &w, &h);
     SDL_SetRenderDrawColor(renderer, 12, 12, 18, 255);
     SDL_RenderClear(renderer);
     const float dot = std::max(2.f, std::floor(std::min(float(w) / 200, float(h) / 400)));
@@ -69,6 +74,7 @@ void loading(SDL_Renderer* renderer, const std::string& name, const char* stage,
     SDL_RenderFillRectF(renderer, &done);
     SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
     line(stage, frame.y + 14 * dot);
+    screen::end(renderer);
     SDL_RenderPresent(renderer);
 }
 
@@ -81,7 +87,8 @@ struct Settings {
     std::string file;      // where it is remembered; empty not to
     Uint32 settling = 0;   // until then, size changes are our own doing
     int sound = 10, music = 10;  // volumes, out of 10
-    bool fullscreen = false, lighting = true;
+    bool fullscreen = false, lighting = true, backglass = true, beside = false;
+    int turn = 0;  // tate mode: degrees
     std::string table;  // the file name of the one last played
 
     void load() {
@@ -103,6 +110,9 @@ struct Settings {
                 else if (name == "music" && value >= 0 && value <= 10) music = int(value);
                 else if (name == "fullscreen") fullscreen = value != 0;
                 else if (name == "lighting") lighting = value != 0;
+                else if (name == "backglass") backglass = value != 0;
+                else if (name == "beside") beside = value != 0;
+                else if (name == "turn" && (value == 90 || value == 270)) turn = int(value);
                 else if (name == "table") table = text;
             }
             std::fclose(f);
@@ -112,8 +122,8 @@ struct Settings {
     void save() const {
         FILE* f = file.empty() ? nullptr : std::fopen(file.c_str(), "w");
         if (!f) return;
-        std::fprintf(f, "zoom=%.3f\nsound=%d\nmusic=%d\nfullscreen=%d\nlighting=%d\ntable=%s\n", double(level), sound, music,
-                     int(fullscreen), int(lighting), table.c_str());
+        std::fprintf(f, "zoom=%.3f\nsound=%d\nmusic=%d\nfullscreen=%d\nlighting=%d\nbackglass=%d\nbeside=%d\nturn=%d\ntable=%s\n", double(level), sound, music,
+                     int(fullscreen), int(lighting), int(backglass), int(beside), turn, table.c_str());
         std::fclose(f);
     }
 
@@ -129,10 +139,10 @@ struct Settings {
     // Takes the level from the window, after the player resized or maximised it.
     void read(SDL_Renderer* renderer, const View& view) {
         // In full screen the width is the screen's, whatever the settings.
-        if (full(SDL_RenderGetWindow(renderer)) || SDL_GetTicks() < settling) return;
+        if (screen::turned || full(SDL_RenderGetWindow(renderer)) || SDL_GetTicks() < settling) return;
         int w = 0, h = 0;
-        SDL_GetRendererOutputSize(renderer, &w, &h);
-        level = w / view.wholeWidth(h);
+        screen::size(renderer, &w, &h);
+        level = (w - view.panelWidth(h)) / view.wholeWidth(h);
         if (level < 1.02f) level = 1;
     }
 
@@ -140,16 +150,16 @@ struct Settings {
     void fit(SDL_Renderer* renderer, const View& view) {
         SDL_Window* window = SDL_RenderGetWindow(renderer);
         settling = SDL_GetTicks() + 500;
-        if (fixed(window)) return;
+        if (screen::turned || fixed(window)) return;
         int w = 0, h = 0, windowWidth = 0, windowHeight = 0;
-        SDL_GetRendererOutputSize(renderer, &w, &h);
+        screen::size(renderer, &w, &h);
         SDL_GetWindowSize(window, &windowWidth, &windowHeight);
         // Window sizes and drawn pixels differ on a scaled desktop.
         const float pixels = windowWidth > 0 ? float(w) / windowWidth : 1;
         const SDL_Rect usable = screen(window);
         int left = 0, right = 0;
         SDL_GetWindowBordersSize(window, nullptr, &left, nullptr, &right);
-        int wanted = int(std::lround(view.wholeWidth(h) / pixels * level));
+        int wanted = int(std::lround((view.wholeWidth(h) * level + view.panelWidth(h)) / pixels));
         if (usable.w > 0) wanted = std::min(wanted, usable.w - left - right);
         if (wanted <= 0 || wanted == windowWidth) return;
         int x = 0, y = 0;
@@ -163,11 +173,11 @@ struct Settings {
     void change(SDL_Renderer* renderer, const View& view, float factor) {
         SDL_Window* window = SDL_RenderGetWindow(renderer);
         int w = 0, h = 0, windowWidth = 0, windowHeight = 0;
-        SDL_GetRendererOutputSize(renderer, &w, &h);
+        screen::size(renderer, &w, &h);
         SDL_GetWindowSize(window, &windowWidth, &windowHeight);
         const float pixels = windowWidth > 0 ? float(w) / windowWidth : 1;
-        const float across = full(window) ? float(w) : screen(window).w * pixels;
-        level = std::clamp(level * factor, 1.f, std::max(1.f, across / view.wholeWidth(h)));
+        const float across = screen::turned || full(window) ? float(w) : screen(window).w * pixels;
+        level = std::clamp(level * factor, 1.f, std::max(1.f, (across - view.panelWidth(h)) / view.wholeWidth(h)));
         if (level < 1.02f) level = 1;
         fit(renderer, view);
     }
@@ -224,7 +234,7 @@ Nav navigation(const SDL_Event& e) {
 void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vector<std::string>& entries, int selected,
               const std::string& footer, bool overGame) {
     int w = 0, h = 0;
-    SDL_GetRendererOutputSize(renderer, &w, &h);
+    screen::size(renderer, &w, &h);
     if (overGame) {
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
         SDL_SetRenderDrawColor(renderer, 8, 8, 14, 215);
@@ -263,9 +273,9 @@ void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vecto
 }
 
 // The pause menu's entries, in order.
-enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, Tables, Entries };
+enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, BackglassEntry, DisplayEntry, Tate, Tables, Entries };
 
-std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen) {
+std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen, bool hasBackglass) {
     const std::string zoom = s.level > 1 ? std::to_string(int(std::lround(s.level * 100))) + "%" : "OFF";
     return {"RESUME",
             "RESTART TABLE",
@@ -274,6 +284,9 @@ std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen) {
             "SOUND: " + std::to_string(s.sound),
             "MUSIC: " + std::to_string(s.music),
             std::string("LIGHTING: ") + (s.lighting ? "ON" : "OFF"),
+            std::string("BACKGLASS: ") + (!hasBackglass ? "NONE" : s.backglass ? "ON" : "OFF"),
+            std::string("DISPLAY: ") + (s.beside ? "AT SIDE" : "ON TOP"),
+            std::string("TATE: ") + (s.turn == 90 ? "RIGHT" : s.turn == 270 ? "LEFT" : "OFF"),
             "CHOOSE ANOTHER TABLE"};
 }
 
@@ -312,24 +325,33 @@ bool gameKey(const SDL_Event& e, Key& key) {
 }
 
 // Plays until the window is closed (false) or another table is asked for (true).
-bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, const Options& options,
+bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, const std::string& name,
+          const Options& options,
           Settings& settings, Gamepads& pads) {
     loading(renderer, name, "PREPARING GRAPHICS", 2);
     View view(renderer, table);
     if (options.unlit || !settings.lighting) view.toggleLighting();
+    Backglass glass;
+    std::unique_ptr<BackglassView> panel;
+    const std::string glassFile = findBackglass(file.string());
+    if (!glassFile.empty() && loadBackglass(glassFile, glass)) panel = std::make_unique<BackglassView>(renderer, glass);
+    if (panel && panel->aspect() <= 0) panel.reset();
+    const bool hasGlass = panel != nullptr;
+    if (settings.backglass) view.showBackglass(panel.get());
+    view.setSideDisplay(settings.beside);
     std::unique_ptr<Audio> audio;
     if (!options.mute && options.screenshot.empty()) audio = std::make_unique<Audio>(table);
     loading(renderer, name, "STARTING TABLE SCRIPT", 3);
     if (audio) audio->setVolume(settings.sound / 10.f, settings.music / 10.f);
     const std::string saveFile = options.saves.empty() ? std::string() : options.saves + name + ".sav";
-    auto game = std::make_unique<Game>(table, options.useScript, saveFile);
+    auto game = std::make_unique<Game>(table, options.useScript, saveFile, hasGlass);
     view.showMatrix(game->romRunning());
     auto restart = [&] {
         if (audio) audio->stop();
         loading(renderer, name, "RESTARTING TABLE", 2);
         const Uint64 since = SDL_GetTicks64();
         game.reset();  // it saves as it goes, and the new one reads that
-        game = std::make_unique<Game>(table, options.useScript, saveFile);
+        game = std::make_unique<Game>(table, options.useScript, saveFile, hasGlass);
         view.showMatrix(game->romRunning());
         view.invalidate();
         // Long enough to be read, on a table that restarts in a blink.
@@ -360,7 +382,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, c
     }
     // A remembered zoom sets the window's width; otherwise the width sets the settings.
     if (settings.file.empty()) settings.read(renderer, view);
-    else if (settings.level > 1) settings.fit(renderer, view);
+    else settings.fit(renderer, view);
     bool outlines = false;
     bool enterTaken = false;  // Enter went to Alt+Enter, so its release does too
     bool zooming[2] = {false, false};  // Down and Up, while used to zoom
@@ -389,6 +411,12 @@ bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, c
         const bool leaving = Settings::full(window);
         toggleFullscreen(window, settings);
         if (leaving) settings.fit(renderer, view);
+    };
+    const auto flipBackglass = [&] {
+        if (!hasGlass) return;
+        settings.backglass = !settings.backglass;
+        view.showBackglass(settings.backglass ? panel.get() : nullptr);
+        settings.fit(renderer, view);
     };
     if (paused && audio) audio->pause(true);
     while (true) {
@@ -430,6 +458,18 @@ bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, c
                 } else if (entry == Lighting && step) {
                     settings.lighting = !settings.lighting;
                     view.toggleLighting();
+                } else if (entry == BackglassEntry && step) {
+                    flipBackglass();
+                } else if (entry == DisplayEntry && step) {
+                    settings.beside = !settings.beside;
+                    view.setSideDisplay(settings.beside);
+                    settings.fit(renderer, view);
+                } else if (entry == Tate && step) {
+                    // Off, right, left and round again.
+                    constexpr int kTurns[] = {0, 90, 270};
+                    const int now = settings.turn == 90 ? 1 : settings.turn == 270 ? 2 : 0;
+                    settings.turn = screen::turned = kTurns[(now + step + 3) % 3];
+                    settings.fit(renderer, view);
                 } else if (entry == Tables && nav == Nav::Accept) {
                     settings.save();
                     return true;
@@ -466,6 +506,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, c
                 if (e.key.keysym.sym == SDLK_o) outlines = !outlines;
                 else if (e.key.keysym.sym == SDLK_l) settings.lighting = !settings.lighting, view.toggleLighting();
                 else if (e.key.keysym.sym == SDLK_r) restart(), held.clear();
+                else if (e.key.keysym.sym == SDLK_b) flipBackglass();
             }
             Key key;
             if (!gameKey(e, key)) continue;
@@ -486,10 +527,12 @@ bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, c
             if (audio->musicEnded()) game->musicEnded();
         }
         view.setZoom(settings.level);
+        screen::begin(renderer);
         view.draw(*game, outlines);
         if (paused)
-            drawMenu(renderer, "PAUSED", pauseEntries(settings, Settings::full(window)), entry,
+            drawMenu(renderer, "PAUSED", pauseEntries(settings, Settings::full(window), hasGlass), entry,
                      "UP/DOWN  LEFT/RIGHT  ENTER  ESC", true);
+        screen::end(renderer);
         if (!options.screenshot.empty()) {
             saveScreenshot(renderer, options.screenshot);
             return false;
@@ -538,8 +581,10 @@ int choose(SDL_Renderer* renderer, const std::vector<fs::path>& tables, int sele
                 default: break;
             }
         }
+        screen::begin(renderer);
         drawMenu(renderer, "VXPINBALL", entries, selected,
                  !message.empty() ? message : tables.empty() ? "NO .VPX FILES FOUND" : "UP/DOWN  ENTER  ESC", false);
+        screen::end(renderer);
         if (!options.screenshot.empty()) {
             saveScreenshot(renderer, options.screenshot);
             return -1;
@@ -563,11 +608,13 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--unlit")) options.unlit = true;
         else if (!std::strcmp(argv[i], "--started")) options.started = true;  // for screenshots of a game
         else if (!std::strcmp(argv[i], "--paused")) options.paused = true;    // likewise
+        else if (!std::strcmp(argv[i], "--side")) options.beside = true;      // display beside the table
+        else if (!std::strcmp(argv[i], "--rotate") && i + 1 < argc) options.turn = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--screenshot") && i + 1 < argc) options.screenshot = argv[++i];
         else if (!std::strcmp(argv[i], "--size") && i + 1 < argc) sized = std::sscanf(argv[++i], "%dx%d", &width, &height) == 2;
         else if (!std::strcmp(argv[i], "--after") && i + 1 < argc) options.warmup = std::atoi(argv[++i]);
         else if (argv[i][0] == '-') {
-            std::fprintf(stderr, "usage: %s [--fullscreen] [--info] [--noscript] [--mute] [--unlit] [--started] [--paused] [--screenshot out.bmp] [--after ms] [--size WxH] [table.vpx | folder]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--fullscreen] [--info] [--noscript] [--mute] [--unlit] [--started] [--paused] [--side] [--rotate 90|270] [--screenshot out.bmp] [--after ms] [--size WxH] [table.vpx | folder]\n", argv[0]);
             return 2;
         } else path = argv[i];
     }
@@ -613,6 +660,9 @@ int main(int argc, char** argv) {
     Gamepads pads;
     // A size given on the command line, or a screenshot, decides the zoom itself.
     if (!sized && options.screenshot.empty()) settings.load();
+    if (options.beside) settings.beside = true;
+    if (options.turn == 0 || options.turn == 90 || options.turn == 270) settings.turn = options.turn;
+    screen::turned = settings.turn;
     if (options.screenshot.empty()) {
         if (char* folder = SDL_GetPrefPath("VXPinball", "VXPinball")) {
             const fs::path saves = fs::path(folder) / "saves";
@@ -646,7 +696,7 @@ int main(int argc, char** argv) {
         const std::string name = fs::path(path).stem().string();
         loading(renderer, name, "READING TABLE", 1);
         if (load(path, single).empty()) {
-            again = play(renderer, single, name, options, settings, pads);
+            again = play(renderer, single, path, name, options, settings, pads);
             const fs::path folder = fs::path(path).parent_path();
             tables = findTables(folder.empty() ? "." : folder);
             for (size_t i = 0; i < tables.size(); ++i)
@@ -666,7 +716,7 @@ int main(int argc, char** argv) {
         const std::string name = tables[size_t(chosen)].stem().string();
         loading(renderer, name, "READING TABLE", 1);
         message = load(tables[size_t(chosen)], table);
-        if (message.empty()) again = play(renderer, table, name, options, settings, pads);
+        if (message.empty()) again = play(renderer, table, tables[size_t(chosen)], name, options, settings, pads);
     }
     settings.save();
     SDL_DestroyRenderer(renderer);

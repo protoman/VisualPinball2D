@@ -3,7 +3,10 @@
 #include <vector>
 #include <SDL.h>
 #include <map>
+#include <memory>
 #include <string>
+#include "backglass.hpp"
+#include "dmd.hpp"
 #include "game.hpp"
 #include "scene.hpp"
 #include "table.hpp"
@@ -22,6 +25,12 @@ public:
     void setZoom(float zoom) { zoom_ = zoom; }
     // The width that shows the whole table in an output of this height.
     float wholeWidth(int height) const;
+    // A backglass goes beside the table, on the right, where there is room.
+    void showBackglass(BackglassView* panel) { panel_ = panel; }
+    float panelWidth(int height) const;  // what it would like to take
+    // Puts the score or machine's display beside the table too, above the
+    // backglass, so that the table gets the whole height.
+    void setSideDisplay(bool on) { beside_ = on; }
     void toggleLighting() { lighting_ = !lighting_; }
     void invalidate() { layerWidth_ = 0; }  // the renderer lost its render targets
     // Makes room above the table for a ROM machine's display.
@@ -29,6 +38,10 @@ public:
 
 private:
     bool matrix_ = false;
+    int screenShown_ = 0;  // the script's display: 1 segments, 2 pictures
+    std::unique_ptr<DmdView> dmd_;
+    bool beside_ = false;
+    BackglassView* panel_ = nullptr;
     std::vector<uint8_t> dots_;  // the display, brightness per dot
     int dotsWide_ = 0, dotsHigh_ = 0;
     unsigned dotsFrame_ = 0;

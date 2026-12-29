@@ -44,7 +44,12 @@ constexpr float kSearchSpeed = 700.f;
 constexpr long kForget = 30000;          // steps after which a search is history
 constexpr int kSearches = 3;             // then the ball goes back to the plunger,
 constexpr float kSameTrap = 60.f;         // at once if it came back to lie this close
-constexpr float kGrip = 0.08f;           // friction between the ball and what it hits
+constexpr float kGrip = 0.08f;           // friction between the ball and a surface of the usual 0.3
+constexpr float kRolling = 100.f;        // speed rolling friction takes from a ball each second
+constexpr float kFalloffSpeed = 1850.f;  // a metre a second, which elasticity falloff counts in
+constexpr float kDipPull = 0.6f;         // of the slope's pull: a rim turns a ball but cannot hold it
+constexpr float kUsualReturn = 0.058f;   // flipper return strength
+constexpr float kCoilRamp = 0.003f;      // seconds for each unit of a flipper's ramp up
 constexpr float kKnock = 200.f;           // a hit slower than this takes no spin
 constexpr float kSpinFade = 0.6f;        // share of side spin the playfield takes each second
 constexpr float kKerb = 10.f;            // edges of a model lower than this are rolled over
@@ -173,7 +178,18 @@ Physics::Physics(const Table& t, bool scripted)
                 const float mass = it.force > 0 ? it.force : 1;
                 mass_.resize(t.items.size(), 1);
                 mass_[size_t(index)] = mass;
+                f.mass = mass;
+                f.strength = it.strength;
+                f.returnStrength = it.returnStrength;
+                f.rampUp = it.rampUp;
+                f.torqueDamping = it.torqueDamping;
+                f.dampingAngle = it.dampingAngle;
+                const Surface rubber = surfaceOf(it);
+                f.elasticity = rubber.elasticity;
+                f.falloff = rubber.falloff;
+                f.friction = rubber.friction;
                 f.upSpeed = kFlipperUp * flipperFactor(it.strength, mass);
+                f.downSpeed = kFlipperDown * std::clamp(std::sqrt(std::max(it.returnStrength, 0.f) / kUsualReturn), 0.7f, 1.3f);
                 if (f.length > 0) flippers_.push_back(f);
                 break;
             }
@@ -237,6 +253,7 @@ Physics::Physics(const Table& t, bool scripted)
     } else {
         spawn_ = {(left_ + right_) / 2, top_ + 4 * kBallRadius};
     }
+    applySurfaces();
     linkSubways();
     buildGrid();
     if (!scripted_) resetBall();
@@ -435,7 +452,7 @@ void Physics::buildMesh(const Item& it, int index) {
     std::string name = it.name;
     for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     // The playfield's own model only adds the walls of holes, which kickers handle.
-    if (it.toy || it.mesh.vertices.empty() || name == "playfield_mesh") return;
+    if (it.toy || it.mesh.vertices.empty()) return;
     struct Point { Vec2 p; float z; Vec2 out; };
     std::vector<Point> points;
     for (const MeshVertex& v : it.mesh.vertices) {
@@ -445,6 +462,24 @@ void Physics::buildMesh(const Item& it, int index) {
         float ax = v.nx, ay = v.ny, az = v.nz;
         turnModel(it, ax, ay, az);
         points.push_back({{it.center.x + x, it.center.y + y}, z + it.z, {ax, ay}});
+    }
+    // The playfield's own model: the walls of its holes are the kickers' work,
+    // but the sloping rims round them turn a ball that rolls over.
+    if (name == "playfield_mesh") {
+        for (size_t i = 0; i + 2 < it.mesh.indices.size(); i += 3) {
+            const uint32_t ia = it.mesh.indices[i], ib = it.mesh.indices[i + 1], ic = it.mesh.indices[i + 2];
+            if (ia >= points.size() || ib >= points.size() || ic >= points.size()) continue;
+            const Point t[3] = {points[ia], points[ib], points[ic]};
+            const auto [low, high] = std::minmax({t[0].z, t[1].z, t[2].z});
+            if (low > -0.3f || low < -30 || high > 1) continue;
+            const Vec2 u = t[1].p - t[0].p, v = t[2].p - t[0].p;
+            const float uz = t[1].z - t[0].z, vz = t[2].z - t[0].z, det = u.x * v.y - u.y * v.x;
+            if (std::fabs(det) < 0.5f) continue;
+            const float steep = std::hypot(uz * v.y - vz * u.y, vz * u.x - uz * v.x) / std::fabs(det);
+            if (steep > 0.05f && steep < 1.7f)
+                dips_.push_back({{t[0].p, t[1].p, t[2].p}, {t[0].z, t[1].z, t[2].z}, index});
+        }
+        return;
     }
     std::set<std::array<int, 5>> seen;
     // Edges of the floor: how many triangles share each, to find its rim.
@@ -461,6 +496,9 @@ void Physics::buildMesh(const Item& it, int index) {
         if (n <= 0) continue;
         if (std::fabs(nz) / n > 0.5f) {
             const auto [low, high] = std::minmax({t[0].z, t[1].z, t[2].z});
+            // Floors of runs below the playfield carry only a ball down there.
+            if (high < -5 && low >= -200 && std::fabs(u.x * v.y - u.y * v.x) >= 0.5f)
+                floors_.push_back({{t[0].p, t[1].p, t[2].p}, {t[0].z, t[1].z, t[2].z}, index});
             // Below the playfield or up by the glass is no place to roll.
             if (low < -5 || high > kGlass + 40 || std::fabs(u.x * v.y - u.y * v.x) < 0.5f) continue;
             floors_.push_back({{t[0].p, t[1].p, t[2].p}, {t[0].z, t[1].z, t[2].z}, index});
@@ -546,6 +584,15 @@ void Physics::buildGrid() {
         for (int y = row(y0); y <= row(y1); ++y)
             for (int x = column(x0); x <= column(x1); ++x)
                 floorGrid_[size_t(y * columns_ + x)].push_back(int(i));
+    }
+    dipGrid_.assign(dips_.empty() ? 0 : grid_.size(), {});
+    for (size_t i = 0; i < dips_.size(); ++i) {
+        const Vec2* c = dips_[i].p;
+        const auto [x0, x1] = std::minmax({c[0].x, c[1].x, c[2].x});
+        const auto [y0, y1] = std::minmax({c[0].y, c[1].y, c[2].y});
+        for (int y = row(y0); y <= row(y1); ++y)
+            for (int x = column(x0); x <= column(x1); ++x)
+                dipGrid_[size_t(y * columns_ + x)].push_back(int(i));
     }
 }
 
@@ -648,6 +695,11 @@ void Physics::followRamps(Ball& ball) {
     const float before = ball.z;
     float surface;
     Vec2 rise;
+    if (ball.under && meshFloor(ball.pos, ball.z + kStepUp, surface, rise) && surface < -5 &&
+        surface >= ball.z - kStepUp) {
+        ball.z = surface;
+        ball.vel = ball.vel + rise * (-kRampGravity * kStep / std::sqrt(1 + dot(rise, rise)));
+    }
     // Rolling on a model's floor: up it, down it, and pulled back by its slope.
     if (!ball.under && ball.z >= 0 && ball.vz <= 0 && ball.vz >= -kHardLanding &&
         meshFloor(ball.pos, ball.z + kStepUp, surface, rise) && surface > 0.5f && surface >= ball.z - kLip * 2) {
@@ -723,9 +775,69 @@ void Physics::setPlunger(bool held) {
     plungerHeld_ = held;
 }
 
-void Physics::setFlipperStrength(int item, float strength) {
-    for (Flipper& f : flippers_)
-        if (f.item == item) f.upSpeed = kFlipperUp * flipperFactor(strength, mass_[size_t(item)]);
+void Physics::setFlipperStrength(int item, float strength) { tuneFlipper(item, "strength", strength); }
+
+void Physics::tuneFlipper(int item, const std::string& name, float value) {
+    for (Flipper& f : flippers_) {
+        if (f.item != item) continue;
+        if (name == "strength") f.strength = value;
+        else if (name == "mass") f.mass = value;
+        else if (name == "return") f.returnStrength = value;
+        else if (name == "rampup") f.rampUp = value;
+        else if (name == "elasticity") f.elasticity = value;
+        else if (name == "elasticityfalloff") f.falloff = value;
+        else if (name == "friction") f.friction = value;
+        else if (name == "eostorque") f.torqueDamping = value;
+        else if (name == "eostorqueangle") f.dampingAngle = value;
+        f.upSpeed = kFlipperUp * flipperFactor(f.strength, f.mass);
+        f.downSpeed = kFlipperDown * std::clamp(std::sqrt(std::max(f.returnStrength, 0.f) / kUsualReturn), 0.7f, 1.3f);
+    }
+}
+
+Surface Physics::surfaceOf(const Item& it) const {
+    if (!it.ownPhysics && !it.physicsMaterial.empty()) {
+        const auto found = table_.surfaces.find(it.physicsMaterial);
+        if (found != table_.surfaces.end()) return found->second;
+    }
+    return {it.elasticity, it.falloff, it.friction};
+}
+
+// Gives everything the ball can hit the bounce and grip the table asks for.
+void Physics::applySurfaces() {
+    for (Collider& c : colliders_) {
+        if (c.item < 0) continue;
+        const Item& it = table_.items[size_t(c.item)];
+        if (it.type == ItemType::Bumper || it.type == ItemType::Gate) continue;
+        const Surface s = surfaceOf(it);
+        // A surface both springy and grippy is rubber, whatever it is built as.
+        if (it.type == ItemType::Rubber || (s.elasticity > 0.6f && s.friction >= 0.5f))
+            c.restitution = std::clamp(s.elasticity, 0.3f, 0.9f);
+        else if (it.type == ItemType::HitTarget)
+            c.restitution = std::clamp(s.elasticity, 0.3f, 0.6f);
+        else
+            c.restitution = std::clamp(s.elasticity, 0.05f, 0.35f);
+        c.falloff = std::max(s.falloff, 0.f);
+        c.friction = std::max(s.friction, 0.f);
+    }
+}
+
+void Physics::rollOverDips(Ball& ball) {
+    if (dipGrid_.empty()) return;
+    const int column = std::clamp(int((ball.pos.x - left_) / kCell), 0, columns_ - 1);
+    const int row = std::clamp(int((ball.pos.y - top_) / kCell), 0, rows_ - 1);
+    for (int i : dipGrid_[size_t(row * columns_ + column)]) {
+        const Floor& f = dips_[size_t(i)];
+        const Vec2 u = f.p[1] - f.p[0], v = f.p[2] - f.p[0], d = ball.pos - f.p[0];
+        const float det = u.x * v.y - u.y * v.x;
+        const float a = (d.x * v.y - d.y * v.x) / det, b = (u.x * d.y - u.y * d.x) / det;
+        if (a < 0 || b < 0 || a + b > 1) continue;
+        const float uz = f.z[1] - f.z[0], vz = f.z[2] - f.z[0];
+        const Vec2 rise{(uz * v.y - vz * u.y) / det, (vz * u.x - uz * v.x) / det};
+        const float steep = length(rise);
+        const float pull = std::min(kRampGravity * steep * 5 / 7, kDipPull * gravity_);
+        ball.vel = ball.vel - rise * (pull / steep * kStep);
+        return;
+    }
 }
 
 void Physics::setOpen(int item, bool open) {
@@ -835,7 +947,12 @@ void Physics::step() {
 
     for (Flipper& f : flippers_) {
         const float target = f.engaged ? f.up : f.rest;
-        const float limit = (f.engaged ? f.upSpeed : kFlipperDown) * kStep;
+        // The coil takes hold gradually, if the table says so.
+        const float full = f.engaged ? f.upSpeed : f.downSpeed;
+        const float taking = std::clamp(f.rampUp, 0.f, 5.f) * kCoilRamp;
+        if (f.speed * (target - f.angle) <= 0) f.rate = 0;
+        f.rate = f.engaged && taking > 0 ? std::min(full, f.rate + full * kStep / taking) : full;
+        const float limit = f.rate * kStep;
         const float move = std::clamp(target - f.angle, -limit, limit);
         f.angle += move;
         f.speed = move / kStep;
@@ -927,10 +1044,16 @@ void Physics::stepBall(Ball& ball) {
     ball.vel = ball.vel * (1 - kDamping * kStep);
     const float speed = length(ball.vel);
     if (speed > kMaxSpeed) ball.vel = ball.vel * (kMaxSpeed / speed);
+    // Rolling friction, on whatever the ball is rolling on.
+    if (ball.vz == 0 && !ball.thrown) {
+        const float now = length(ball.vel);
+        if (now > 0) ball.vel = ball.vel * (std::max(0.f, now - kRolling * kStep) / now);
+    }
     const Vec2 from = ball.pos;
     ball.pos = ball.pos + ball.vel * kStep;
 
     followRamps(ball);
+    if (!ball.under && ball.ramp < 0 && ball.z < 0.5f) rollOverDips(ball);
     roll(ball, ball.pos - from);
     const int column = std::clamp(int((ball.pos.x - left_) / kCell), 0, columns_ - 1);
     const int row = std::clamp(int((ball.pos.y - top_) / kCell), 0, rows_ - 1);
@@ -1011,7 +1134,8 @@ void Physics::collide(Ball& ball, const Collider& c) {
     if (distance >= reach || distance <= 0 || dot(away, c.face) < 0) return;
     bool kicked = false;
     const float impact = bounce(ball, away * (1 / distance), reach - distance, {0, 0}, c.restitution,
-                                c.item >= 0 && kickOff_[size_t(c.item)] ? 0.f : c.kick, c.threshold, &kicked);
+                                c.item >= 0 && kickOff_[size_t(c.item)] ? 0.f : c.kick, c.threshold, &kicked,
+                                c.falloff, c.friction);
     if (c.item < 0) return;
     const Item& it = table_.items[size_t(c.item)];
     if (it.type == ItemType::Bumper) {
@@ -1039,23 +1163,30 @@ void Physics::collide(Ball& ball, const Flipper& f) {
     // Velocity of the rubber where it touches: rotation about the pivot.
     const Vec2 arm = closest - f.center;
     const float omega = f.speed * kDegrees;
-    bounce(ball, away * (1 / distance), reach - distance, {-arm.y * omega, arm.x * omega}, 0.3f, 0, 0);
+    float spring = std::clamp(0.4f * f.elasticity, 0.15f, 0.45f);
+    // Held at the end of its stroke the coil eases off, and the flipper gives.
+    if (f.engaged && f.speed == 0 && std::fabs(f.angle - f.up) <= f.dampingAngle)
+        spring *= 0.6f + 0.4f * std::clamp(f.torqueDamping, 0.f, 1.f);
+    bounce(ball, away * (1 / distance), reach - distance, {-arm.y * omega, arm.x * omega}, spring, 0, 0, nullptr,
+           std::max(f.falloff, 0.f), f.friction);
 }
 
 float Physics::bounce(Ball& ball, Vec2 n, float depth, Vec2 surface, float restitution, float kick,
-                      float threshold, bool* kicked) {
+                      float threshold, bool* kicked,
+                      float falloff, float friction) {
     ball.pos = ball.pos + n * depth;
     const float approach = dot(ball.vel - surface, n);
     if (approach >= 0) return 0;
     // Slow contacts do not bounce, so a resting or rolling ball stays put.
-    const float e = approach > -60 ? 0.f : restitution;
+    const float e = approach > -60 ? 0.f : restitution / (1 + falloff * -approach / kFalloffSpeed);
     ball.vel = ball.vel - n * ((1 + e) * approach);
     // The surface drags at the ball, trading some speed along it for spin. A
     // solid ball gives up two sevenths of the slip to stop it altogether.
     const Vec2 along{-n.y, n.x};
     const float slip = dot(ball.vel - surface, along) - ball.spin;
     // Only a knock grips: a ball resting on a wall or rolling along it is free.
-    const float most = approach < -kKnock ? kGrip * (1 + e) * -approach : 0.f;
+    const float grip = kGrip * std::clamp(friction / 0.3f, 0.1f, 2.5f);
+    const float most = approach < -kKnock ? grip * (1 + e) * -approach : 0.f;
     const float change = std::clamp(-slip * 2 / 7, -most, most);
     ball.vel = ball.vel + along * change;
     ball.spin -= change * 5 / 2;

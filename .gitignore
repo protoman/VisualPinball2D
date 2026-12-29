@@ -4,6 +4,8 @@ scripts/
 roms/
 tmp/
 music/
+backglass/
+*.directb2s
 *.vpx
 *.zip
 *.nv

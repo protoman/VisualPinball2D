@@ -29,6 +29,13 @@ struct Material {
     float opacity = 1;            // only applies when the material enables it
 };
 
+// How a surface treats a ball that meets it.
+struct Surface {
+    float elasticity = 0.3f;  // share of the speed into it that comes back
+    float falloff = 0;        // and how much less of it for harder hits
+    float friction = 0.3f;    // grip, which turns speed along it into spin
+};
+
 struct Item {
     ItemType type{};
     std::string name;
@@ -41,7 +48,13 @@ struct Item {
     float baseRadius = 0, endRadius = 0;   // flipper
     float width = 0, widthEnd = 0;         // ramp bottom/top, plunger, hit target, rubber thickness
     float heightBottom = 0, heightTop = 50; // walls and rubbers, above the playfield
-    float elasticity = 0.3f;               // how much a wall bounces the ball
+    float elasticity = 0.3f;               // how much it bounces the ball,
+    float falloff = 0, friction = 0.3f;    // less so for hard hits, and its grip
+    std::string physicsMaterial;           // shared surface settings, by name,
+    bool ownPhysics = false;               // unless the item keeps its own
+    float returnStrength = 0.058f;         // flipper: of the spring that drops it,
+    float rampUp = 0;                      // how gradually the coil takes hold,
+    float torqueDamping = 0.75f, dampingAngle = 6;  // and how it eases off near the end
     bool additive = false;                 // primitives: adds light, so black is nothing
     bool unseen = false;                   // kickers of the invisible kind
     bool fallThrough = false;              // kickers: a hole the ball drops through
@@ -99,6 +112,7 @@ struct Table {
     std::string directory = ".";  // where the file was loaded from
     std::map<std::string, std::vector<uint8_t>> images;  // used by items, by lower-case name
     std::map<std::string, Material> materials;           // by name
+    std::map<std::string, Surface> surfaces;             // physics materials, by name
     std::vector<Collection> collections;
     std::map<std::string, std::vector<uint8_t>> sounds;  // audio files, by lower-case name
 };
