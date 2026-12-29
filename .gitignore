@@ -1,0 +1,9 @@
+build/
+tables/
+scripts/
+roms/
+tmp/
+music/
+*.vpx
+*.zip
+*.nv

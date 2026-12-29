@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
+// Streams are lists of tagged records: int32 length, 4-char tag, length-4 bytes.
+#include "table.hpp"
+#include "cfb.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cctype>
+#include <cstring>
+#include <stdexcept>
+#include <set>
+#include <zlib.h>
+
+namespace {
+struct Record {
+    char tag[5];
+    const uint8_t* data;
+    size_t size;
+
+    bool is(const char* t) const { return std::memcmp(tag, t, 4) == 0; }
+    float f32(size_t at = 0) const {
+        float v = 0;
+        if (at + 4 <= size) std::memcpy(&v, data + at, 4);
+        return v;
+    }
+    int32_t i32() const {
+        int32_t v = 0;
+        if (size >= 4) std::memcpy(&v, data, 4);
+        return v;
+    }
+    Vec2 vec2() const { return {f32(0), f32(4)}; }
+    // int32 byte count followed by 8-bit characters
+    std::string bytes() const {
+        if (size < 4) return {};
+        const size_t n = std::min<size_t>(uint32_t(i32()), size - 4);
+        return std::string(reinterpret_cast<const char*>(data + 4), n);
+    }
+    // Names are in the Windows Latin encoding; the script names them in UTF-8.
+    static void append(std::string& out, unsigned char c) {
+        if (c < 0x80) out += char(c);
+        else out += {char(0xc0 | (c >> 6)), char(0x80 | (c & 0x3f))};
+    }
+    std::string str() const {
+        std::string out;
+        for (char c : bytes()) append(out, static_cast<unsigned char>(c));
+        return out;
+    }
+    // same, but stored as UTF-16; object names stay within Latin in practice
+    std::string wstr() const {
+        const std::string raw = bytes();
+        std::string out;
+        for (size_t i = 0; i < raw.size(); i += 2) append(out, static_cast<unsigned char>(raw[i]));
+        return out;
+    }
+};
+
+class Reader {
+public:
+    Reader(const std::vector<uint8_t>& d, size_t start) : d_(d), pos_(start) {}
+    bool next(Record& r) {
+        if (pos_ + 8 > d_.size()) return false;
+        uint32_t len;
+        std::memcpy(&len, &d_[pos_], 4);
+        if (len < 4 || len > d_.size() - pos_ - 4) return false;
+        std::memcpy(r.tag, &d_[pos_ + 4], 4);
+        r.tag[4] = 0;
+        r.data = d_.data() + pos_ + 8;
+        r.size = len - 4;
+        pos_ += 4 + size_t(len);
+        return true;
+    }
+    // Reads an int32-prefixed blob that follows a record (used by CODE).
+    std::string blob() {
+        uint32_t n = 0;
+        if (pos_ + 4 <= d_.size()) std::memcpy(&n, &d_[pos_], 4);
+        pos_ = std::min(pos_ + 4, d_.size());
+        n = uint32_t(std::min<size_t>(n, d_.size() - pos_));
+        std::string s(d_.begin() + pos_, d_.begin() + pos_ + n);
+        pos_ += n;
+        return s;
+    }
+
+private:
+    const std::vector<uint8_t>& d_;
+    size_t pos_;
+};
+
+std::string lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Mesh data is zlib-compressed. Returns an empty vector if it does not fit.
+template <typename T>
+std::vector<T> inflate(const uint8_t* data, size_t size, size_t count) {
+    if (!count || count > (1u << 20)) return {};
+    std::vector<T> out(count);
+    uLongf bytes = uLongf(count * sizeof(T));
+    if (uncompress(reinterpret_cast<Bytef*>(out.data()), &bytes, data, uLong(size)) != Z_OK ||
+        bytes != count * sizeof(T))
+        return {};
+    return out;
+}
+
+Material parseMaterial(const Record& record, std::string& name) {
+    const std::vector<uint8_t> nested(record.data, record.data + record.size);
+    Reader reader(nested, 0);
+    Record r;
+    Material m;
+    float opacity = 1;
+    bool translucent = false;
+    while (reader.next(r)) {
+        if (r.is("NAME")) name = r.str();
+        else if (r.is("BASE")) m.color = uint32_t(r.i32());
+        else if (r.is("OPAC")) opacity = r.f32();
+        else if (r.is("EOPA")) translucent = r.i32() != 0;
+        else if (r.is("ENDB")) break;
+    }
+    if (translucent) m.opacity = opacity;
+    return m;
+}
+
+Item parseItem(const std::vector<uint8_t>& d) {
+    Item item;
+    int32_t type = 0;
+    std::memcpy(&type, d.data(), 4);
+    item.type = ItemType(type);
+
+    Reader reader(d, 4);
+    Record r;
+    bool inPoint = false;
+    ControlPoint point;
+    size_t vertexCount = 0, indexCount = 0;
+    while (reader.next(r)) {
+        if (r.is("FONT")) break;  // followed by a non-record font blob
+        if (r.is("DPNT")) { inPoint = true; point = {}; continue; }
+        if (r.is("ENDB")) {
+            if (!inPoint) break;
+            item.points.push_back(point);
+            inPoint = false;
+            continue;
+        }
+        if (inPoint) {
+            if (r.is("VCEN")) point.pos = r.vec2();
+            else if (r.is("SMTH")) point.smooth = r.i32() != 0;
+            else if (r.is("POSZ")) point.z = r.f32();
+            else if (r.is("SLNG")) point.slingshot = r.i32() != 0;
+            continue;
+        }
+        if (r.is("NAME")) item.name = r.wstr();
+        else if (r.is("IMAG")) item.image = r.str();
+        else if (r.is("MATR") && r.size > 4) item.material = r.str();
+        else if (r.is("TOMA")) item.material = r.str();
+        else if (r.is("RUMA")) item.rubberMaterial = r.str();
+        else if (r.is("SURF")) item.surface = r.str();
+        else if (r.is("VSBL") || r.is("TVIS") || r.is("RVIS") || r.is("FVIS")) item.visible = r.i32() != 0;
+        else if (r.is("HIGH")) item.decalHeight = r.f32();
+        else if (r.is("ALGN")) item.wrapImage = r.i32() != 0;
+        else if (r.is("TYPE") && item.type == ItemType::Ramp) item.shape = r.i32();
+        else if (std::memcmp(r.tag, "RTV", 3) == 0 && r.tag[3] >= '0' && r.tag[3] <= '8')
+            item.rotTra[r.tag[3] - '0'] = r.f32();
+        else if (r.is("M3VN")) vertexCount = size_t(std::max(0, r.i32()));
+        else if (r.is("M3FN")) indexCount = size_t(std::max(0, r.i32()));
+        else if (r.is("M3CX")) item.mesh.vertices = inflate<MeshVertex>(r.data, r.size, vertexCount);
+        else if (r.is("M3AY")) {
+            auto frame = inflate<FrameVertex>(r.data, r.size, vertexCount);
+            if (!frame.empty()) item.frames.push_back(std::move(frame));
+        }
+        else if (r.is("M3CI")) {
+            if (vertexCount > 65535) {
+                item.mesh.indices = inflate<uint32_t>(r.data, r.size, indexCount);
+            } else {
+                const auto shorts = inflate<uint16_t>(r.data, r.size, indexCount);
+                item.mesh.indices.assign(shorts.begin(), shorts.end());
+            }
+        }
+        else if (r.is("VCEN")) item.center = r.vec2();
+        else if (r.is("VPOS")) { item.center = r.vec2(); item.z = r.f32(8); }
+        else if (r.is("VSIZ")) {  // scale of the target model, about 1.6 units wide
+            for (int i = 0; i < 3; ++i) item.size[i] = r.f32(4 * size_t(i));
+            if (item.type == ItemType::HitTarget) item.width = 1.6f * r.f32();
+        }
+        else if (r.is("RADI")) item.radius = r.f32();
+        else if (r.is("LGTH") || r.is("FLPR")) item.length = r.f32();
+        else if (r.is("ROTA") || r.is("ROTZ")) item.rotation = r.f32();
+        else if (r.is("ANGS")) item.startAngle = r.f32();
+        else if (r.is("ANGE")) item.endAngle = r.f32();
+        else if (r.is("BASR")) item.baseRadius = r.f32();
+        else if (r.is("ENDR")) item.endRadius = r.f32();
+        else if (r.is("WDBT") || r.is("WDTH")) item.width = r.f32();
+        // A whole number for rubbers, a float for ramps.
+        else if (r.is("WDTP")) item.widthEnd = item.type == ItemType::Rubber ? float(r.i32()) : r.f32();
+        else if (r.is("HTBT")) item.heightBottom = r.f32();
+        else if (r.is("HTTP")) item.heightTop = r.f32();
+        else if (r.is("CLDW") || r.is("CLDR")) item.collidable = r.i32() != 0;
+        else if (r.is("ISTO")) item.toy = r.i32() != 0;
+        else if (r.is("RADX") && item.type == ItemType::Ramp) item.wireSpan = r.f32();
+        else if (r.is("WLHL")) item.wallLeft = r.f32();
+        else if (r.is("WLHR")) item.wallRight = r.f32();
+        else if (r.is("HPSL")) item.stroke = r.f32();
+        else if (r.is("MPRK")) item.parkPosition = r.f32();
+        else if (r.is("HTEV")) item.hasHitEvent = r.i32() != 0;
+        else if (r.is("DROP")) item.droppable = r.i32() != 0;
+        // Hit target shapes 1, 2 and 7 are the drop targets.
+        else if (r.is("TRTY")) item.droppable = r.i32() == 1 || r.i32() == 2 || r.i32() == 7;
+        else if (r.is("ISDR")) item.startsDropped = r.i32() != 0;
+        else if (r.is("EBLD")) item.enabled = r.i32() != 0;
+        else if (r.is("THRS")) item.hitThreshold = r.f32();
+        else if (r.is("TMON")) item.timerEnabled = r.i32() != 0;
+        else if (r.is("TMIN")) item.timerInterval = r.i32();
+        else if (r.is("STTF")) item.lightState = r.f32();
+        else if (r.is("COLR")) item.color = uint32_t(r.i32());
+        else if (r.is("COL2")) item.color2 = uint32_t(r.i32());
+        else if (r.is("BWTH") && item.type == ItemType::Light) item.intensity = r.f32();
+        else if (r.is("ELAS")) item.elasticity = r.f32();
+        else if (r.is("ADDB")) item.additive = r.i32() != 0;
+        else if (r.is("TYPE") && item.type == ItemType::Kicker) item.unseen = r.i32() == 0;
+        else if (r.is("TWWA")) item.twoWay = r.i32() != 0;
+        else if (r.is("BPAT")) item.blinkPattern = r.str();
+        else if (r.is("BULT")) item.bulb = r.i32() != 0;
+        else if (r.is("SLGF")) item.slingForce = r.f32();
+        else if (r.is("STRG")) item.strength = r.f32();
+        else if (r.is("FATH")) item.fallThrough = r.i32() != 0;
+        else if (r.is("FALP")) item.alpha = float(r.i32());
+        else if (r.is("FHEI")) item.z = r.f32();
+        else if (r.is("FLAX")) item.center.x = r.f32();
+        else if (r.is("FLAY")) item.center.y = r.f32();
+        else if (r.is("FROZ")) item.rotation = r.f32();
+        else if (r.is("FORC")) item.force = r.f32();
+        else if (r.is("SPDF")) item.fireSpeed = r.f32();
+        else if (r.is("MEST")) item.momentum = r.f32();
+        else if (r.is("BINT")) item.blinkInterval = r.i32();
+        else if (r.is("SLTH")) item.slingThreshold = r.f32();
+    }
+    return item;
+}
+
+// A sound is three strings (name, original path, unused) and the audio. WAV
+// files are stored as their format and samples; others as the whole file.
+void parseSound(const std::vector<uint8_t>& d, Table& table) {
+    size_t at = 0;
+    const auto number = [&](size_t bytes) {
+        if (bytes > d.size() - at) throw std::runtime_error("truncated sound");
+        uint32_t v = 0;
+        std::memcpy(&v, d.data() + at, bytes);
+        at += bytes;
+        return v;
+    };
+    const auto block = [&](size_t size) {
+        if (size > d.size() - at) throw std::runtime_error("truncated sound");
+        const uint8_t* start = d.data() + at;
+        at += size;
+        return std::vector<uint8_t>(start, start + size);
+    };
+    std::string text[3];
+    for (std::string& s : text) {
+        const auto bytes = block(number(4));
+        s.assign(bytes.begin(), bytes.end());
+    }
+    std::string name = text[0], path = text[1];
+    for (std::string* s : {&name, &path})
+        for (char& c : *s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (path.size() < 4 || path.compare(path.size() - 4, 4, ".wav") != 0) {
+        table.sounds[name] = block(number(4));
+        return;
+    }
+    const auto format = block(16);
+    number(2);  // size of format extensions, not stored
+    const auto samples = block(number(4));
+    std::vector<uint8_t> wav;
+    const auto tag = [&](const char* t) { wav.insert(wav.end(), t, t + 4); };
+    const auto word = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) wav.push_back(uint8_t(v >> (8 * i)));
+    };
+    tag("RIFF");
+    word(uint32_t(36 + samples.size()));
+    tag("WAVE");
+    tag("fmt ");
+    word(16);
+    wav.insert(wav.end(), format.begin(), format.end());
+    tag("data");
+    word(uint32_t(samples.size()));
+    wav.insert(wav.end(), samples.begin(), samples.end());
+    table.sounds[name] = std::move(wav);
+}
+
+struct Image { std::string name; std::vector<uint8_t> data; };
+
+Image parseImage(const std::vector<uint8_t>& d) {
+    Image image;
+    Reader reader(d, 0);
+    Record r;
+    bool inFile = false;
+    while (reader.next(r)) {
+        if (r.is("JPEG")) inFile = true;  // nested record list holding the file
+        else if (r.is("ENDB")) { if (!inFile) break; inFile = false; }
+        else if (r.is("NAME") && !inFile) image.name = r.str();
+        else if (r.is("DATA") && inFile) image.data.assign(r.data, r.data + r.size);
+        else if (r.is("BITS")) break;     // legacy raw bitmap, not supported yet
+    }
+    return image;
+}
+}  // namespace
+
+Table loadTable(const std::string& path) {
+    const CompoundFile file(path);
+    Table table;
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) table.directory = path.substr(0, slash);
+
+    const auto game = file.read("GameStg/GameData");
+    Reader reader(game, 0);
+    Record r;
+    // The author gives the gentlest and steepest tilt; difficulty picks between them.
+    float gentlest = table.slope, steepest = table.slope, difficulty = 0.5f;
+    while (reader.next(r)) {
+        if (r.is("SLOP")) gentlest = r.f32();
+        else if (r.is("SLPX")) steepest = r.f32();
+        else if (r.is("TDFT")) difficulty = r.f32();
+        else if (r.is("LEFT")) table.left = r.f32();
+        else if (r.is("TOPX")) table.top = r.f32();
+        else if (r.is("RGHT")) table.right = r.f32();
+        else if (r.is("BOTM")) table.bottom = r.f32();
+        else if (r.is("IMAG")) table.playfieldImage = r.str();
+        else if (r.is("CODE")) table.script = reader.blob();
+        else if (r.is("NAME")) table.name = r.wstr();
+        else if (r.is("MATE")) {
+            // Tables saved before Visual Pinball 10.8 keep materials as an array
+            // of 76-byte entries: name, colours and shading, then opacity.
+            constexpr size_t kEntry = 76, kBase = 32, kOpacity = 68, kActive = 72;
+            for (size_t at = 0; at + kEntry <= r.size; at += kEntry) {
+                const uint8_t* e = r.data + at;
+                const std::string name(e, std::find(e, e + kBase, 0));
+                Material m;
+                std::memcpy(&m.color, e + kBase, 4);
+                float opacity = 1;
+                std::memcpy(&opacity, e + kOpacity, 4);
+                if (e[kActive] & 1) m.opacity = opacity;
+                table.materials.emplace(name, m);  // a newer MATR entry wins
+            }
+        }
+        else if (r.is("MATR")) {
+            std::string name;
+            const Material m = parseMaterial(r, name);
+            table.materials[name] = m;
+        }
+        else if (r.is("ENDB")) break;
+    }
+    table.slope = std::clamp(gentlest + (steepest - gentlest) * std::clamp(difficulty, 0.f, 1.f), 0.5f, 15.f);
+
+    for (int i = 0; file.has("GameStg/Sound" + std::to_string(i)); ++i) {
+        try {
+            parseSound(file.read("GameStg/Sound" + std::to_string(i)), table);
+        } catch (const std::runtime_error&) {
+            // One damaged sound is no reason to refuse the table.
+        }
+    }
+
+    for (int i = 0;; ++i) {
+        const auto name = "GameStg/GameItem" + std::to_string(i);
+        if (!file.has(name)) break;
+        const auto data = file.read(name);
+        if (data.size() >= 4) table.items.push_back(parseItem(data));
+    }
+
+    for (int i = 0;; ++i) {
+        const auto stream = "GameStg/Collection" + std::to_string(i);
+        if (!file.has(stream)) break;
+        const auto data = file.read(stream);
+        Collection collection;
+        Reader records(data, 0);
+        while (records.next(r)) {
+            if (r.is("NAME")) collection.name = r.wstr();
+            else if (r.is("ITEM")) collection.items.push_back(r.wstr());
+            else if (r.is("EVNT")) collection.fireEvents = r.i32() != 0;
+            else if (r.is("ENDB")) break;
+        }
+        table.collections.push_back(std::move(collection));
+    }
+
+    std::set<std::string> wanted{lower(table.playfieldImage)};
+    for (const Item& item : table.items)
+        // Glow overlays of baked tables are never drawn, and are huge.
+        if (!item.image.empty() && lower(item.name).rfind("lm_", 0) != 0) wanted.insert(lower(item.image));
+    const std::string script = lower(table.script);
+    for (int i = 0;; ++i) {
+        const auto name = "GameStg/Image" + std::to_string(i);
+        if (!file.has(name)) break;
+        Image image = parseImage(file.read(name));
+        const std::string key = lower(image.name);
+        // Scripts swap pictures, often building the names, so keep the others too.
+        // HDR sky images are only for 3D lighting.
+        // A big one is kept only if the script spells its name out.
+        const bool named = !key.empty() && script.find('"' + key + '"') != std::string::npos;
+        if (image.data.empty() ||
+            (!wanted.count(key) && !named && (script.empty() || image.data.size() > 4'000'000)))
+            continue;
+        if (key != lower(table.playfieldImage)) {
+            table.images[key] = std::move(image.data);
+            continue;
+        }
+        // Raised floors may show the playfield picture too.
+        for (const Item& item : table.items)
+            if (item.type == ItemType::Wall && item.visible && lower(item.image) == key) {
+                table.images[key] = image.data;
+                break;
+            }
+        table.playfield = std::move(image.data);
+    }
+    return table;
+}

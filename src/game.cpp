@@ -1,0 +1,1699 @@
+// SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
+// The script sees table items as COM objects (IDispatch). Members we implement
+// act on the game; any other property is just remembered, so that scripts which
+// drive 3D effects we do not draw still run.
+#include "game.hpp"
+#include "rom.hpp"
+#include <libwinevbs.h>
+
+#include <libwinevbs.h>
+#include <oleauto.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <unistd.h>
+#include <utility>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+const GUID kVBScript = {0xb54f3741, 0x5b07, 0x11cf, {0xa4, 0xb0, 0x00, 0xaa, 0x00, 0x4a, 0x55, 0xe8}};
+
+std::wstring wide(const std::string& s) {  // scripts are Latin-1
+    std::wstring w;
+    for (unsigned char c : s) w += wchar_t(c);
+    return w;
+}
+std::string lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+std::string narrow(const wchar_t* w) {
+    std::string s;
+    for (; w && *w; ++w) s += char(*w);
+    return s;
+}
+bool isIdentifier(const std::string& s) {
+    if (s.empty() || !std::isalpha(static_cast<unsigned char>(s[0]))) return false;
+    return std::all_of(s.begin(), s.end(),
+                       [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+}
+
+double toNumber(const VARIANT& v) {
+    VARIANT out;
+    VariantInit(&out);
+    if (FAILED(VariantChangeType(&out, const_cast<VARIANT*>(&v), 0, VT_R8))) return 0;
+    return V_R8(&out);
+}
+void setNumber(VARIANT* v, double d) {
+    V_VT(v) = VT_R8;
+    V_R8(v) = d;
+}
+void setLong(VARIANT* v, long d) {
+    V_VT(v) = VT_I4;
+    V_I4(v) = int(d);
+}
+void setBool(VARIANT* v, bool b) {
+    V_VT(v) = VT_BOOL;
+    V_BOOL(v) = b ? VARIANT_TRUE : VARIANT_FALSE;
+}
+void setString(VARIANT* v, const wchar_t* s) {
+    V_VT(v) = VT_BSTR;
+    V_BSTR(v) = SysAllocString(s);
+}
+
+using Args = std::vector<VARIANT>;  // borrowed, in call order
+
+// Answers just enough for VBScript's TypeName(), which scripts use to tell one
+// kind of table object from another.
+class TypeName : public ITypeInfo {
+public:
+    explicit TypeName(const std::wstring& name) : name_(name) {}
+    virtual ~TypeName() = default;
+    STDMETHODIMP QueryInterface(REFIID, void** out) override {
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const ULONG left = --refs_;
+        if (!left) delete this;
+        return left;
+    }
+    STDMETHODIMP GetDocumentation(MEMBERID, BSTR* name, BSTR* doc, DWORD* context, BSTR* help) override {
+        if (name) *name = SysAllocString(name_.c_str());
+        if (doc) *doc = nullptr;
+        if (context) *context = 0;
+        if (help) *help = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetTypeAttr(TYPEATTR**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetTypeComp(ITypeComp**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetFuncDesc(UINT, FUNCDESC**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetVarDesc(UINT, VARDESC**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetNames(MEMBERID, BSTR*, UINT, UINT*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetRefTypeOfImplType(UINT, HREFTYPE*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetImplTypeFlags(UINT, INT*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetIDsOfNames(LPOLESTR*, UINT, MEMBERID*) override { return E_NOTIMPL; }
+    STDMETHODIMP Invoke(PVOID, MEMBERID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*, UINT*) override {
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP GetDllEntry(MEMBERID, INVOKEKIND, BSTR*, BSTR*, WORD*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetRefTypeInfo(HREFTYPE, ITypeInfo**) override { return E_NOTIMPL; }
+    STDMETHODIMP AddressOfMember(MEMBERID, INVOKEKIND, PVOID*) override { return E_NOTIMPL; }
+    STDMETHODIMP CreateInstance(IUnknown*, REFIID, PVOID*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetMops(MEMBERID, BSTR*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetContainingTypeLib(ITypeLib**, UINT*) override { return E_NOTIMPL; }
+    STDMETHODIMP_(void) ReleaseTypeAttr(TYPEATTR*) override {}
+    STDMETHODIMP_(void) ReleaseFuncDesc(FUNCDESC*) override {}
+    STDMETHODIMP_(void) ReleaseVarDesc(VARDESC*) override {}
+
+private:
+    std::wstring name_;
+    ULONG refs_ = 1;
+};
+
+class Object : public IDispatch {
+public:
+    struct Member {
+        std::function<void(VARIANT*)> get;
+        std::function<void(const VARIANT&)> put;
+        std::function<void(const Args&, VARIANT*)> call;
+        std::function<void(const Args&)> putAt;  // x(index...) = value: indexes, then value
+    };
+
+    // A closed object rejects unknown names; used for the global namespace.
+    explicit Object(bool open = true) : open_(open) {}
+    virtual ~Object() {
+        for (auto& [id, value] : values_) VariantClear(&value);
+    }
+
+    void setType(const std::string& type) { type_ = type; }
+    Member& member(const std::string& name) { return members_[id(lower(name))]; }
+    void method(const std::string& name, std::function<void(const Args&, VARIANT*)> f) {
+        member(name).call = std::move(f);
+    }
+    void property(const std::string& name, std::function<void(VARIANT*)> get,
+                  std::function<void(const VARIANT&)> put = {}) {
+        member(name).get = std::move(get);
+        member(name).put = std::move(put);
+    }
+    void constant(const std::string& name, double value) {
+        property(name, [value](VARIANT* out) { setNumber(out, value); });
+    }
+    void preset(const std::string& name, double value) {
+        setNumber(&values_[id(lower(name))], value);
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
+        if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_IDispatch)) {
+            *out = static_cast<IDispatch*>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    // Objects belong to the Game, not to the script's reference counts.
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetTypeInfoCount(UINT* n) override {
+        *n = type_.empty() ? 0 : 1;
+        return S_OK;
+    }
+    STDMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo** info) override {
+        if (type_.empty()) return E_NOTIMPL;
+        *info = new TypeName(wide(type_));
+        return S_OK;
+    }
+    STDMETHODIMP GetIDsOfNames(REFIID, LPOLESTR* names, UINT count, LCID, DISPID* ids) override {
+        for (UINT i = 0; i < count; ++i) {
+            const std::string name = lower(narrow(names[i]));
+            if (!open_ && !ids_.count(name)) return DISP_E_UNKNOWNNAME;
+            ids[i] = id(name);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP Invoke(DISPID which, REFIID, LCID, WORD flags, DISPPARAMS* params, VARIANT* result,
+                        EXCEPINFO*, UINT*) override {
+        Args args;
+        for (UINT i = params ? params->cArgs : 0; i > 0; --i) args.push_back(params->rgvarg[i - 1]);
+        VARIANT scratch;
+        VariantInit(&scratch);
+        VARIANT* out = result ? result : &scratch;
+        auto found = members_.find(which);
+        const Member* m = found == members_.end() ? nullptr : &found->second;
+
+        if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF)) {
+            if (args.empty()) return DISP_E_BADPARAMCOUNT;
+            if (m && m->putAt && args.size() > 1) m->putAt(args);
+            else if (m && m->put) m->put(args.back());
+            else VariantCopyInd(&values_[which], &args.back());
+        } else if (m && m->call) {
+            m->call(args, out);
+        } else if (m && m->get) {
+            m->get(out);
+        } else {
+            auto value = values_.find(which);
+            if (value != values_.end()) VariantCopy(out, &value->second);
+            else setLong(out, 0);
+        }
+        VariantClear(&scratch);
+        return S_OK;
+    }
+
+private:
+    DISPID id(const std::string& name) {
+        auto [it, added] = ids_.emplace(name, DISPID(ids_.size() + 1));
+        return it->second;
+    }
+    bool open_;
+    std::string type_;
+    std::map<std::string, DISPID> ids_;
+    std::map<DISPID, Member> members_;
+    std::map<DISPID, VARIANT> values_;
+};
+
+const char* const kControllerStandIn = R"vbs(
+Const DOFContactors = 1, DOFKnocker = 2, DOFChimes = 3, DOFBell = 4, DOFGear = 5
+Const DOFShaker = 6, DOFFlippers = 7, DOFTargets = 8, DOFDropTargets = 9
+Const DOFOff = 0, DOFOn = 1, DOFPulse = 2
+Function SoundFX(sound, effect)
+  SoundFX = sound
+End Function
+Sub DOF(number, state)
+End Sub
+Sub LoadEM
+End Sub
+)vbs";
+
+// Finds a helper script such as core.vbs: beside the table first, then in the
+// scripts folder. Only plain file names are accepted.
+std::string readScript(const std::string& name, const std::string& tableDirectory) {
+    if (name.empty() || name.find_first_of("/\\") != std::string::npos) return {};
+    std::vector<std::string> folders{tableDirectory, tableDirectory + "/scripts"};
+    if (const char* env = std::getenv("VXPINBALL_SCRIPTS")) folders.push_back(env);
+    folders.push_back("scripts");
+    char exe[4096];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        std::string path(exe, size_t(n));
+        path.erase(path.find_last_of('/'));
+        folders.push_back(path + "/scripts");
+        folders.push_back(path + "/../scripts");
+    }
+    for (const std::string& folder : folders) {
+        std::ifstream in(folder + "/" + name, std::ios::binary);
+        if (!in) {  // tables are written on Windows, where case does not matter
+            std::error_code error;
+            for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
+                if (lower(entry.path().filename().string()) != lower(name)) continue;
+                in.clear();
+                in.open(entry.path(), std::ios::binary);
+                break;
+            }
+        }
+        if (!in) continue;
+        std::string text(std::istreambuf_iterator<char>(in), {});
+        if (text.compare(0, 3, "\xef\xbb\xbf") == 0) text.erase(0, 3);
+        return text;
+    }
+    return {};
+}
+
+// Tables keep high scores in files, and often read back what they just wrote.
+// They get files that live in memory only, so nothing on disk is touched.
+struct MemoryFiles {
+    static constexpr size_t kLimit = 1 << 20;  // per file, and no script needs more
+    std::map<std::string, std::string> content;
+    std::string open;  // one file at a time, which is how tables use them
+    size_t at = 0;
+} memory;
+
+std::string argument(const Args& a, size_t i) {
+    VARIANT s;
+    VariantInit(&s);
+    std::string text;
+    if (i < a.size() && SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&a[i]), 0, VT_BSTR)))
+        text = narrow(V_BSTR(&s));
+    VariantClear(&s);
+    return text;
+}
+std::wstring widened(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+void write(const std::string& text) {
+    std::string& file = memory.content[memory.open];
+    if (!memory.open.empty() && file.size() + text.size() <= MemoryFiles::kLimit) file += text;
+}
+
+// The name of the ROM a table's script asks for: cGameName = "ij_l7".
+std::string romName(const std::string& script) {
+    std::istringstream in(script);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = lower(line.substr(0, line.find('\'')));
+        size_t at = line.find("cgamename");
+        if (at == std::string::npos) continue;
+        at = line.find_first_not_of(" \t", at + 9);
+        if (at == std::string::npos || line[at] != '=') continue;
+        at = line.find_first_not_of(" \t", at + 1);
+        if (at == std::string::npos || line[at] != '"') continue;
+        const size_t end = line.find('"', at + 1);
+        if (end != std::string::npos) return line.substr(at + 1, end - at - 1);
+    }
+    return {};
+}
+
+// What core.vbs expects of "VPinMAME.Controller", over PinMAME. Settings it
+// only stores, such as ShowTitle, need no members.
+std::string romGame;         // the ROM on offer to the script, if any
+bool romStarted = false;     // the script has started it
+std::string romWanted;       // what the script set as GameName
+
+int number(const Args& a, size_t i) { return i < a.size() ? int(toNumber(a[i])) : 0; }
+
+// Changes as the array of (number, state) rows that core.vbs walks, or Empty.
+void giveChanges(const rom::Changes& changes, VARIANT* out) {
+    if (changes.empty()) return;
+    SAFEARRAYBOUND bounds[2] = {{ULONG(changes.size()), 0}, {2, 0}};
+    SAFEARRAY* array = SafeArrayCreate(VT_VARIANT, 2, bounds);
+    for (LONG row = 0; row < LONG(changes.size()); ++row)
+        for (LONG column = 0; column < 2; ++column) {
+            LONG at[2] = {row, column};
+            VARIANT v;
+            setLong(&v, column ? changes[size_t(row)].second : changes[size_t(row)].first);
+            SafeArrayPutElement(array, at, &v);
+        }
+    V_VT(out) = VT_ARRAY | VT_VARIANT;
+    V_ARRAY(out) = array;
+}
+
+void giveObject(Object& o, VARIANT* out) {
+    V_VT(out) = VT_DISPATCH;
+    V_DISPATCH(out) = &o;
+}
+
+Object& romController() {
+    static Object controller, games, settings;
+    static const bool ready = [] {
+        controller.property(
+            "gamename", [](VARIANT* out) { setString(out, widened(romWanted).c_str()); },
+            [](const VARIANT& v) { romWanted = lower(argument({v}, 0)); });
+        controller.method("run", [](const Args&, VARIANT*) {
+            // Only the ROM looked for: a script cannot name another file.
+            romStarted = romWanted == romGame && rom::start(romGame);
+        });
+        controller.method("stop", [](const Args&, VARIANT*) { rom::stop(); });
+        controller.property(
+            "pause", [](VARIANT* out) { setBool(out, false); },
+            [](const VARIANT& v) { rom::pause(toNumber(v) != 0); });
+        controller.constant("version", 3060000);
+        controller.property("isrunning", [](VARIANT* out) { setBool(out, rom::running()); });
+        controller.method("switch", [](const Args& a, VARIANT* out) {
+            setBool(out, rom::getSwitch(number(a, 0)) != 0);
+        });
+        controller.member("switch").putAt = [](const Args& a) {
+            rom::setSwitch(number(a, 0), toNumber(a.back()) != 0 ? 1 : 0);
+        };
+        controller.method("solenoid", [](const Args& a, VARIANT* out) { setLong(out, rom::solenoid(number(a, 0))); });
+        controller.method("lamp", [](const Args& a, VARIANT* out) { setLong(out, rom::lamp(number(a, 0))); });
+        controller.method("getmech", [](const Args& a, VARIANT* out) { setLong(out, rom::mech(number(a, 0))); });
+        controller.method("mech", [](const Args&, VARIANT* out) { setLong(out, 0); });
+        controller.member("mech").putAt = [](const Args&) {};
+        controller.method("dip", [](const Args& a, VARIANT* out) { setLong(out, rom::dip(number(a, 0))); });
+        controller.member("dip").putAt = [](const Args& a) { rom::setDip(number(a, 0), number(a, 1)); };
+        controller.method("solmask", [](const Args&, VARIANT* out) { setLong(out, -1); });
+        controller.member("solmask").putAt = [](const Args& a) { rom::setSolMask(number(a, 0), number(a, 1)); };
+        controller.property("changedsolenoids",
+                            [](VARIANT* out) { giveChanges(rom::changedSolenoids(), out); });
+        controller.property("changedlamps", [](VARIANT* out) { giveChanges(rom::changedLamps(), out); });
+        controller.property("changedgistrings", [](VARIANT* out) { giveChanges(rom::changedStrings(), out); });
+        // Displays we draw ourselves or do not have.
+        for (const char* none : {"changedleds", "changedpdleds", "changednvram", "nvram", "rawdmdpixels",
+                                 "rawdmdcoloredpixels", "newsoundcommands"})
+            controller.method(none, [](const Args&, VARIANT*) {});
+        controller.method("games", [](const Args&, VARIANT* out) { giveObject(games, out); });
+        games.property("settings", [](VARIANT* out) { giveObject(settings, out); });
+        settings.method("value", [](const Args&, VARIANT* out) { setLong(out, 0); });
+        settings.member("value").putAt = [](const Args&) {};
+        return true;
+    }();
+    (void)ready;
+    return controller;
+}
+
+HRESULT createStandIn(const WCHAR* progid, IClassFactory*, IUnknown** out) {
+    static Object files, stream;
+    static const bool ready = [] {
+        stream.property("atendofstream",
+                        [](VARIANT* v) { setBool(v, memory.at >= memory.content[memory.open].size()); });
+        stream.method("readall", [](const Args&, VARIANT* v) {
+            const std::string& file = memory.content[memory.open];
+            setString(v, widened(file.substr(std::min(memory.at, file.size()))).c_str());
+            memory.at = file.size();
+        });
+        stream.method("readline", [](const Args&, VARIANT* v) {
+            const std::string& file = memory.content[memory.open];
+            const size_t from = std::min(memory.at, file.size());
+            const size_t end = std::min(file.find('\n', from), file.size());
+            std::string line = file.substr(from, end - from);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            memory.at = end + 1;
+            setString(v, widened(line).c_str());
+        });
+        stream.method("write", [](const Args& a, VARIANT*) { write(argument(a, 0)); });
+        stream.method("writeline", [](const Args& a, VARIANT*) { write(argument(a, 0) + "\r\n"); });
+        stream.method("close", [](const Args&, VARIANT*) {});
+        const auto give = [](VARIANT* v) {
+            V_VT(v) = VT_DISPATCH;
+            V_DISPATCH(v) = &stream;
+        };
+        // The mode says read (1), replace (2) or append (8).
+        const auto start = [give](const std::string& name, bool replace, VARIANT* v) {
+            memory.open = lower(name);
+            memory.at = 0;
+            if (replace) memory.content[memory.open].clear();
+            give(v);
+        };
+        files.method("fileexists", [](const Args& a, VARIANT* v) {
+            setBool(v, memory.content.count(lower(argument(a, 0))) != 0);
+        });
+        // The one folder there is: the empty UserDirectory the files live in.
+        files.method("folderexists",
+                     [](const Args& a, VARIANT* v) { setBool(v, argument(a, 0).empty()); });
+        files.method("createtextfile",
+                     [start](const Args& a, VARIANT* v) { start(argument(a, 0), true, v); });
+        files.method("opentextfile", [start](const Args& a, VARIANT* v) {
+            start(argument(a, 0), a.size() > 1 && toNumber(a[1]) == 2, v);
+        });
+        files.method("getfile", [start](const Args& a, VARIANT* v) { start(argument(a, 0), false, v); });
+        stream.method("openastextstream", [give](const Args&, VARIANT* v) { give(v); });
+        return true;
+    }();
+    if (!romGame.empty() && lower(narrow(progid)) == "vpinmame.controller") {
+        *out = static_cast<IDispatch*>(&romController());
+        return S_OK;
+    }
+    if (!ready || lower(narrow(progid)) != "scripting.filesystemobject") return CLASS_E_CLASSNOTAVAILABLE;
+    *out = static_cast<IDispatch*>(&files);
+    return S_OK;
+}
+
+// Whether the script itself starts games, leaving comments aside.
+bool hasOwnGame(const std::string& script) {
+    std::istringstream in(script);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = lower(line.substr(0, line.find('\'')));
+        if (line.find("startgamekey") != std::string::npos || line.find("addcreditkey") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+// Inside "Sub Bumper1_Hit", Me means Bumper1. The engine only knows Me in
+// classes, so put the item's name in its place.
+std::string resolveMe(const std::string& script, const std::set<std::string>& items) {
+    std::istringstream in(script);
+    std::string line, out, owner;
+    while (std::getline(in, line)) {
+        std::vector<std::pair<size_t, std::string>> words;
+        for (size_t i = 0; i < line.size();) {
+            if (line[i] == '\'') break;
+            if (line[i] == '"') {
+                i = line.find('"', i + 1);
+                if (i == std::string::npos) break;
+                ++i;
+            } else if (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '_') {
+                size_t end = i;
+                while (end < line.size() &&
+                       (std::isalnum(static_cast<unsigned char>(line[end])) || line[end] == '_'))
+                    ++end;
+                words.emplace_back(i, line.substr(i, end - i));
+                i = end;
+            } else {
+                ++i;
+            }
+        }
+        size_t shift = 0;
+        for (size_t w = 0; w < words.size(); ++w) {
+            const std::string word = lower(words[w].second);
+            if (word == "sub" && w + 1 < words.size() && (w == 0 || lower(words[w - 1].second) != "exit")) {
+                if (w > 0 && lower(words[w - 1].second) == "end") continue;
+                const std::string name = words[w + 1].second;
+                const size_t split = name.rfind('_');
+                owner.clear();
+                if (split != std::string::npos && items.count(lower(name.substr(0, split))))
+                    owner = name.substr(0, split);
+            } else if (word == "sub" && w > 0 && lower(words[w - 1].second) == "end") {
+                owner.clear();
+            } else if (word == "me" && !owner.empty()) {
+                line.replace(words[w].first + shift, 2, owner);
+                shift += owner.size() - 2;
+            }
+        }
+        out += line + "\n";
+    }
+    return out;
+}
+}  // namespace
+
+struct Game::Script : public IActiveScriptSite {
+    // Virtual key codes handed to Table_KeyDown.
+    static constexpr int kLeftKey = 42, kRightKey = 54, kPlungerKey = 28;
+    static constexpr int kStartKey = 2, kCoinKey = 6, kLeftTiltKey = 44, kRightTiltKey = 53, kCenterTiltKey = 57;
+
+    struct Element {
+        Object object;
+        bool timerEnabled = false;
+        int interval = 100;
+        long due = 0;
+        float light = 0;
+        float brightness = 1;  // lamps fade through this and stay switched on
+        uint32_t color = 0, color2 = 0;  // lamps
+        std::string text;   // text boxes
+        double value = 0;   // reels
+        bool visible = true, changed = false;
+        std::string image;  // lower case
+        float strength = 0;  // the most the script has given a flipper
+        float interval_ = 125;  // ms a blinking lamp takes for each step
+        std::string pattern;    // of its blinking
+        // A model the script has moved: rotTra, then x, y, z and size.
+        float pose[15] = {};
+        unsigned moves = 0;
+        float opacity = -1;       // a flasher's, percent; a model's glow below
+        float glow = 0, glow0 = 0;  // BlendDisableLighting, now and as first set
+        float frame = -1;         // of a model's animation
+        std::string material;
+    };
+
+    const Table& table;
+    Physics& physics;
+    std::vector<std::unique_ptr<Element>> elements;  // one per table item
+    Element tableElement;
+    Object globals{false};
+    std::map<std::string, IDispatch*> named;
+    std::map<int, std::unique_ptr<Object>> ballObjects;
+    std::map<std::string, DISPID> handlers;
+    std::set<std::string> reported;
+    IActiveScript* engine = nullptr;
+    IActiveScriptParse* parser = nullptr;
+    IDispatch* module = nullptr;
+    int activeBall = 0, errors = 0;
+    double musicVolume = 1;
+    unsigned visibilityChanges = 0;
+    std::map<std::string, float> materialOpacity;  // by lower-case name, once a script sets it
+    std::vector<SoundRequest> sounds;
+    std::map<std::string, std::string>* values = nullptr;  // what SaveValue keeps
+    long now = 0;
+
+    Script(const Table& t, Physics& p) : table(t), physics(p) {}
+    ~Script() {
+        if (module) module->Release();
+        if (engine) {
+            engine->Close();
+            engine->Release();
+        }
+        if (parser) parser->Release();
+    }
+
+    // IActiveScriptSite
+    STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
+        if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_IActiveScriptSite)) {
+            *out = static_cast<IActiveScriptSite*>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetLCID(LCID* lcid) override {
+        *lcid = 0x409;
+        return S_OK;
+    }
+    STDMETHODIMP GetItemInfo(LPCOLESTR name, DWORD mask, IUnknown** unknown, ITypeInfo** info) override {
+        if (info) *info = nullptr;
+        auto it = named.find(lower(narrow(name)));
+        if (!(mask & SCRIPTINFO_IUNKNOWN) || !unknown || it == named.end()) return TYPE_E_ELEMENTNOTFOUND;
+        *unknown = it->second;
+        return S_OK;
+    }
+    STDMETHODIMP GetDocVersionString(BSTR*) override { return E_NOTIMPL; }
+    STDMETHODIMP OnScriptTerminate(const VARIANT*, const EXCEPINFO*) override { return S_OK; }
+    STDMETHODIMP OnStateChange(SCRIPTSTATE) override { return S_OK; }
+    STDMETHODIMP OnEnterScript() override { return S_OK; }
+    STDMETHODIMP OnLeaveScript() override { return S_OK; }
+    STDMETHODIMP OnScriptError(IActiveScriptError* error) override {
+        EXCEPINFO info{};
+        DWORD context = 0;
+        ULONG line = 0;
+        LONG column = 0;
+        error->GetExceptionInfo(&info);
+        error->GetSourcePosition(&context, &line, &column);
+        std::string text = "line " + std::to_string(line + 1) + ": " +
+                           (info.bstrDescription ? narrow(info.bstrDescription) : "unknown error");
+        ++errors;
+        if (reported.insert(text).second) std::fprintf(stderr, "script error, %s\n", text.c_str());
+        SysFreeString(info.bstrDescription);
+        SysFreeString(info.bstrSource);
+        SysFreeString(info.bstrHelpFile);
+        return S_OK;
+    }
+
+    Object* ballObject(int id) {
+        auto& slot = ballObjects[id];
+        if (slot) return slot.get();
+        slot = std::make_unique<Object>();
+        auto field = [this, id](Object& o, const char* name, std::function<float&(Ball&)> ref, float scale) {
+            o.property(
+                name,
+                [this, id, ref, scale](VARIANT* out) {
+                    Ball* b = physics.findBall(id);
+                    setNumber(out, b ? ref(*b) / scale : 0);
+                },
+                [this, id, ref, scale](const VARIANT& v) {
+                    if (Ball* b = physics.findBall(id)) ref(*b) = float(toNumber(v)) * scale;
+                });
+        };
+        // Script velocities are VP units per 10 ms.
+        field(*slot, "x", [](Ball& b) -> float& { return b.pos.x; }, 1);
+        field(*slot, "y", [](Ball& b) -> float& { return b.pos.y; }, 1);
+        field(*slot, "velx", [](Ball& b) -> float& { return b.vel.x; }, 100);
+        field(*slot, "vely", [](Ball& b) -> float& { return b.vel.y; }, 100);
+        slot->property(  // upwards
+            "velz",
+            [this, id](VARIANT* out) {
+                Ball* b = physics.findBall(id);
+                setNumber(out, b ? b->vz / 100 : 0);
+            },
+            [this, id](const VARIANT& v) {
+                Ball* b = physics.findBall(id);
+                if (!b || b->ramp >= 0 || b->heldBy >= 0) return;
+                b->vz = float(toNumber(v)) * 100;
+                if (b->vz > 0) b->z = std::max(b->z, 0.01f);  // off the playfield
+            });
+        slot->property(  // the script's height is that of the centre
+            "z",
+            [this, id](VARIANT* out) {
+                Ball* b = physics.findBall(id);
+                setNumber(out, b ? b->z + Physics::kBallRadius : 0);
+            },
+            [this, id](const VARIANT& v) {
+                if (Ball* b = physics.findBall(id)) b->z = std::max(0.f, float(toNumber(v)) - Physics::kBallRadius);
+            });
+        return slot.get();
+    }
+
+    static const char* typeName(ItemType type) {
+        switch (type) {
+            case ItemType::Wall: return "Wall";
+            case ItemType::Flipper: return "Flipper";
+            case ItemType::Timer: return "Timer";
+            case ItemType::Plunger: return "Plunger";
+            case ItemType::Bumper: return "Bumper";
+            case ItemType::Trigger: return "Trigger";
+            case ItemType::Light: return "Light";
+            case ItemType::Kicker: return "Kicker";
+            case ItemType::Decal: return "Decal";
+            case ItemType::Gate: return "Gate";
+            case ItemType::Spinner: return "Spinner";
+            case ItemType::Ramp: return "Ramp";
+            case ItemType::Reel: return "DispReel";
+            case ItemType::Primitive: return "Primitive";
+            case ItemType::Flasher: return "Flasher";
+            case ItemType::Rubber: return "Rubber";
+            case ItemType::HitTarget: return "HitTarget";
+            default: return "Textbox";
+        }
+    }
+
+    void setupElement(int index) {
+        const Item& item = table.items[size_t(index)];
+        Element& e = *elements[size_t(index)];
+        Object& o = e.object;
+        e.interval = item.timerInterval;
+        e.timerEnabled = item.timerEnabled;
+        e.due = std::max(1, e.interval);
+        e.light = item.lightState;
+        e.color = item.color;
+        e.color2 = item.color2;
+        e.interval_ = float(item.blinkInterval);
+        e.pattern = item.blinkPattern;
+        e.opacity = item.alpha;
+        e.material = item.material;
+        for (int i = 0; i < 9; ++i) e.pose[i] = item.rotTra[i];
+        e.pose[9] = item.center.x, e.pose[10] = item.center.y, e.pose[11] = item.z;
+        for (int i = 0; i < 3; ++i) e.pose[12 + i] = item.size[i];
+
+        o.setType(typeName(item.type));
+        e.visible = item.visible;
+        e.image = lower(item.image);
+        o.property(
+            "image", [&e](VARIANT* out) { setString(out, wide(e.image).c_str()); },
+            [this, &e, &item](const VARIANT& v) {
+                VARIANT s;
+                VariantInit(&s);
+                if (SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&v), 0, VT_BSTR)))
+                    e.image = lower(narrow(V_BSTR(&s)));
+                VariantClear(&s);
+                if (!e.changed && e.image != lower(item.image)) {
+                    e.changed = true;
+                    ++visibilityChanges;
+                }
+            });
+        o.property(
+            "visible", [&e](VARIANT* out) { setBool(out, e.visible); },
+            [this, &e, &item](const VARIANT& v) {
+                e.visible = toNumber(v) != 0;
+                if (!e.changed && e.visible != item.visible) {
+                    e.changed = true;
+                    ++visibilityChanges;
+                }
+            });
+        o.property("name", [&item](VARIANT* out) { setString(out, wide(item.name).c_str()); });
+
+        o.property("x", [&item](VARIANT* out) { setNumber(out, item.center.x); });
+        o.property("y", [&item](VARIANT* out) { setNumber(out, item.center.y); });
+        o.property(
+            "timerenabled", [&e](VARIANT* out) { setBool(out, e.timerEnabled); },
+            [this, &e](const VARIANT& v) {
+                const bool on = toNumber(v) != 0;
+                if (on && !e.timerEnabled) e.due = now + std::max(1, e.interval);
+                e.timerEnabled = on;
+            });
+        o.property(
+            "timerinterval", [&e](VARIANT* out) { setLong(out, e.interval); },
+            [this, &e](const VARIANT& v) {
+                e.interval = int(toNumber(v));
+                e.due = now + std::max(1, e.interval);
+            });
+        if (item.type == ItemType::Timer) {  // for timer objects these are the same thing
+            o.member("enabled") = o.member("timerenabled");
+            o.member("interval") = o.member("timerinterval");
+        }
+
+        switch (item.type) {
+            case ItemType::Flipper:
+                o.method("rotatetoend", [this, index](const Args&, VARIANT*) { physics.setFlipper(index, true); });
+                o.method("rotatetostart", [this, index](const Args&, VARIANT*) { physics.setFlipper(index, false); });
+                o.property("startangle", [&item](VARIANT* out) { setNumber(out, item.startAngle); });
+                o.property("endangle", [&item](VARIANT* out) { setNumber(out, item.endAngle); });
+                o.property("length", [&item](VARIANT* out) { setNumber(out, item.length); });
+                // Settings of VPinball's flipper that table scripts read back.
+                o.preset("return", 0.06);
+                o.property(
+                    "strength", [&e, &item](VARIANT* out) { setNumber(out, e.strength > 0 ? e.strength : item.strength); },
+                    // Scripts lower it for the start of a stroke; the full value is what counts.
+                    [this, &e, index](const VARIANT& v) {
+                        e.strength = std::max(e.strength, float(toNumber(v)));
+                        physics.setFlipperStrength(index, e.strength);
+                    });
+                o.preset("elasticity", 0.8);
+                o.preset("elasticityfalloff", 0.43);
+                o.preset("eostorque", 0.75);
+                o.preset("eostorqueangle", 6);
+                o.preset("rampup", 0);
+                o.property("currentangle", [this, index](VARIANT* out) {
+                    for (const Flipper& f : physics.flippers())
+                        if (f.item == index) setNumber(out, f.angle);
+                });
+                break;
+            case ItemType::Plunger:
+                o.method("pullback", [this](const Args&, VARIANT*) { physics.setPlunger(true); });
+                o.method("pullbackandretract", [this](const Args&, VARIANT*) { physics.setPlunger(true); });
+                o.method("fire", [this](const Args&, VARIANT*) { physics.firePlunger(); });
+                o.method("createball", [this, index](const Args&, VARIANT* out) { newBall(index, out); });
+                o.property(
+                    "firespeed", [&item](VARIANT* out) { setNumber(out, item.fireSpeed); },
+                    [this](const VARIANT& v) { physics.setFireSpeed(float(toNumber(v))); });
+                break;
+            case ItemType::Bumper:
+                o.property(
+                    "force", [&item](VARIANT* out) { setNumber(out, item.force); },
+                    [this, index](const VARIANT& v) { physics.setBumperForce(index, float(toNumber(v))); });
+                o.property(
+                    "threshold", [&item](VARIANT* out) { setNumber(out, item.hitThreshold); },
+                    [this, index](const VARIANT& v) { physics.setThreshold(index, float(toNumber(v))); });
+                break;
+            case ItemType::Gate:
+            case ItemType::Spinner:
+                o.property("currentangle",
+                           [this, index](VARIANT* out) { setNumber(out, physics.swingAngle(index)); });
+                if (item.type == ItemType::Gate) {
+                    o.property(
+                        "open", [this, index](VARIANT* out) { setBool(out, physics.open(index)); },
+                        [this, index](const VARIANT& v) { physics.setOpen(index, toNumber(v) != 0); });
+                    o.property(
+                        "collidable", [this, index](VARIANT* out) { setBool(out, physics.collidable(index)); },
+                        [this, index](const VARIANT& v) { physics.setCollidable(index, toNumber(v) != 0); });
+                }
+                break;
+            case ItemType::Flasher:
+                o.property(
+                    "opacity", [&e](VARIANT* out) { setNumber(out, e.opacity); },
+                    [&e](const VARIANT& v) { e.opacity = float(toNumber(v)); });
+                o.property(
+                    "color", [&e](VARIANT* out) { setLong(out, int(e.color)); },
+                    [&e](const VARIANT& v) { e.color = uint32_t(toNumber(v)); });
+                o.property(
+                    "intensityscale", [&e](VARIANT* out) { setNumber(out, e.brightness); },
+                    [&e](const VARIANT& v) { e.brightness = float(toNumber(v)); });
+                o.member("imagea") = o.member("image");
+                break;
+            case ItemType::Primitive: {
+                o.property(
+                    "material", [&e](VARIANT* out) { setString(out, wide(e.material).c_str()); },
+                    [&e](const VARIANT& v) {
+                        VARIANT s;
+                        VariantInit(&s);
+                        if (SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&v), 0, VT_BSTR)))
+                            e.material = narrow(V_BSTR(&s));
+                        VariantClear(&s);
+                    });
+                o.property(
+                    "blenddisablelighting", [&e](VARIANT* out) { setNumber(out, e.glow); },
+                    [&e](const VARIANT& v) { e.glow = float(toNumber(v)); });
+                o.method("showframe", [&e](const Args& a, VARIANT*) {
+                    if (a.empty()) return;
+                    const float to = float(toNumber(a[0]));
+                    if (std::fabs(to - e.frame) < 0.05f) return;
+                    e.frame = to;
+                    ++e.moves;
+                });
+                static const char* const names[15] = {"rotx", "roty", "rotz", "transx", "transy", "transz",
+                                                      "objrotx", "objroty", "objrotz", "x", "y", "z",
+                                                      "size_x", "size_y", "size_z"};
+                for (int i = 0; i < 15; ++i)
+                    o.property(
+                        names[i], [&e, i](VARIANT* out) { setNumber(out, e.pose[i]); },
+                        [this, &e, i](const VARIANT& v) {
+                            const float to = float(toNumber(v));
+                            if (std::fabs(to - e.pose[i]) < 0.05f) return;
+                            e.pose[i] = to;
+                            ++e.moves;
+                        });
+                break;
+            }
+            case ItemType::Kicker:
+                o.method("createball", [this, index](const Args&, VARIANT* out) { newBall(index, out); });
+                o.method("createsizedball", [this, index](const Args&, VARIANT* out) { newBall(index, out); });
+                o.method("createsizedballwithmass", [this, index](const Args&, VARIANT* out) { newBall(index, out); });
+                o.method("destroyball", [this, index](const Args&, VARIANT*) { physics.destroyBall(index); });
+                o.method("kick", [this, index](const Args& a, VARIANT*) {
+                    if (a.size() < 2) return;
+                    // An incline is in radians; a few scripts give degrees.
+                    float incline = a.size() >= 3 ? float(toNumber(a[2])) : 0;
+                    if (incline > 1.6f) incline *= 3.14159265f / 180;
+                    physics.kick(index, float(toNumber(a[0])), float(toNumber(a[1])),
+                                 std::clamp(incline, 0.f, 1.55f));
+                });
+                o.property(
+                    "enabled", [this, index](VARIANT* out) { setBool(out, physics.enabled(index)); },
+                    [this, index](const VARIANT& v) { physics.setEnabled(index, toNumber(v) != 0); });
+                o.property("ballcntover", [this, index](VARIANT* out) { setLong(out, physics.ballCount(index)); });
+                o.property("ballcount", [this, index](VARIANT* out) { setLong(out, physics.ballCount(index)); });
+                break;
+            case ItemType::TextBox:
+                o.property(
+                    "text", [&e](VARIANT* out) { setString(out, wide(e.text).c_str()); },
+                    [&e](const VARIANT& v) {
+                        VARIANT s;
+                        VariantInit(&s);
+                        if (SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&v), 0, VT_BSTR)))
+                            e.text = narrow(V_BSTR(&s));
+                        VariantClear(&s);
+                    });
+                break;
+            case ItemType::Reel:
+                o.method("setvalue", [&e](const Args& a, VARIANT*) {
+                    if (!a.empty()) e.value = toNumber(a[0]);
+                });
+                o.method("addvalue", [&e](const Args& a, VARIANT*) {
+                    if (!a.empty()) e.value += toNumber(a[0]);
+                });
+                o.method("resettozero", [&e](const Args&, VARIANT*) { e.value = 0; });
+                o.property(
+                    "value", [&e](VARIANT* out) { setNumber(out, e.value); },
+                    [&e](const VARIANT& v) { e.value = toNumber(v); });
+                break;
+            case ItemType::Light:
+                o.property(
+                    "color", [&e](VARIANT* out) { setLong(out, int(e.color)); },
+                    [&e](const VARIANT& v) { e.color = uint32_t(toNumber(v)); });
+                o.property(
+                    "colorfull", [&e](VARIANT* out) { setLong(out, int(e.color2)); },
+                    [&e](const VARIANT& v) { e.color2 = uint32_t(toNumber(v)); });
+                o.property(
+                    "blinkpattern", [&e](VARIANT* out) { setString(out, wide(e.pattern).c_str()); },
+                    [&e](const VARIANT& v) {
+                        VARIANT s;
+                        VariantInit(&s);
+                        if (SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&v), 0, VT_BSTR)))
+                            e.pattern = narrow(V_BSTR(&s));
+                        VariantClear(&s);
+                    });
+                o.property(
+                    "blinkinterval", [&e](VARIANT* out) { setNumber(out, e.interval_); },
+                    [&e](const VARIANT& v) { e.interval_ = float(toNumber(v)); });
+                o.property(
+                    "state", [&e](VARIANT* out) { setNumber(out, e.light); },
+                    [&e](const VARIANT& v) { e.light = float(toNumber(v)); });
+                o.property(
+                    "intensityscale", [&e](VARIANT* out) { setNumber(out, e.brightness); },
+                    [&e](const VARIANT& v) { e.brightness = float(toNumber(v)); });
+                break;
+            case ItemType::Wall:
+            case ItemType::HitTarget:
+                o.property(
+                    "isdropped", [this, index](VARIANT* out) { setBool(out, physics.dropped(index)); },
+                    [this, index](const VARIANT& v) { physics.setDropped(index, toNumber(v) != 0); });
+                if (item.type == ItemType::Wall) {
+                    o.property(
+                        "disabled", [this, index](VARIANT* out) { setBool(out, physics.kickOff(index)); },
+                        [this, index](const VARIANT& v) { physics.setKickOff(index, toNumber(v) != 0); });
+                    o.property(
+                        "slingshotthreshold", [&item](VARIANT* out) { setNumber(out, item.slingThreshold); },
+                        [this, index](const VARIANT& v) { physics.setThreshold(index, float(toNumber(v))); });
+                }
+                break;
+            default: break;
+        }
+        if (item.type == ItemType::Wall || item.type == ItemType::Ramp || item.type == ItemType::Rubber ||
+            item.type == ItemType::Primitive || item.type == ItemType::HitTarget)
+            o.property(
+                "collidable", [this, index](VARIANT* out) { setBool(out, physics.collidable(index)); },
+                [this, index](const VARIANT& v) { physics.setCollidable(index, toNumber(v) != 0); });
+    }
+
+    void newBall(int item, VARIANT* out) {
+        V_VT(out) = VT_DISPATCH;
+        V_DISPATCH(out) = ballObject(physics.createBall(item));
+    }
+
+    void sound(const Args& a, bool stop) {
+        // PlaySound name, loops, volume, pan, randompitch, pitch, reuse, restart
+        SoundRequest r;
+        VARIANT text;
+        VariantInit(&text);
+        if (!a.empty() && SUCCEEDED(VariantChangeType(&text, const_cast<VARIANT*>(&a[0]), 0, VT_BSTR)))
+            r.name = lower(narrow(V_BSTR(&text)));
+        VariantClear(&text);
+        const auto number = [&](size_t i, double fallback) { return i < a.size() ? toNumber(a[i]) : fallback; };
+        r.stop = stop;
+        r.loops = int(number(1, 0));
+        r.volume = std::clamp(float(number(2, 1)), 0.f, 1.f);
+        r.pan = std::clamp(float(number(3, 0)), -1.f, 1.f);
+        r.randomPitch = std::clamp(float(number(4, 0)), 0.f, 1.f);
+        r.pitch = float(number(5, 0));
+        r.reuse = number(6, 0) != 0;
+        r.restart = number(7, 0) != 0;
+        if (!r.name.empty() && sounds.size() < 256) sounds.push_back(std::move(r));
+    }
+
+    // PlayMusic name, volume; EndMusic; MusicVolume = x
+    void music(const std::string& name, double volume, bool stop) {
+        SoundRequest r;
+        r.music = true;
+        r.name = name;
+        r.stop = stop;
+        r.volume = std::clamp(float(volume), 0.f, 1.f);
+        if (sounds.size() < 256) sounds.push_back(std::move(r));
+    }
+
+    void setupGlobals() {
+        globals.constant("leftflipperkey", kLeftKey);
+        globals.constant("rightflipperkey", kRightKey);
+        globals.constant("plungerkey", kPlungerKey);
+        globals.constant("leftmagnasave", 29);
+        globals.constant("rightmagnasave", 157);
+        globals.constant("lefttiltkey", kLeftTiltKey);
+        globals.constant("righttiltkey", kRightTiltKey);
+        globals.constant("centertiltkey", kCenterTiltKey);
+        globals.constant("startgamekey", kStartKey);
+        globals.constant("lockbarkey", 31);  // the button on a cabinet's front rail
+        globals.constant("stagedleftflipperkey", 219);
+        globals.constant("stagedrightflipperkey", 220);
+        globals.constant("nightday", 50);  // the room brightness, 0 to 100
+        globals.constant("addcreditkey2", 4);
+        globals.constant("addcreditkey", kCoinKey);
+        globals.constant("mechanicaltilt", 20);
+        globals.constant("renderingmode", 0);  // a plain desktop screen, not VR
+        if (!romGame.empty()) {  // controller.vbs and core.vbs ask what runs them
+            globals.constant("vpbuildversion", 10800);
+            globals.constant("getplayerhwnd", 0);
+            // The key codes VPinball has bound to its actions, such as coin (9).
+            globals.method("vpxactionkey", [](const Args& a, VARIANT* out) {
+                const int action = number(a, 0);
+                setLong(out, action == 9 ? kCoinKey : 1000 + action);
+            });
+        }
+        // Things that only affect Visual Pinball's 3D look.
+        // A material's opacity, which scripts fade to light parts up: the name,
+        // then the opacity eighth and whether it applies thirteenth.
+        globals.method("updatematerial", [this](const Args& a, VARIANT*) {
+            if (a.size() < 13 || toNumber(a[12]) == 0) return;
+            VARIANT s;
+            VariantInit(&s);
+            if (SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&a[0]), 0, VT_BSTR)))
+                materialOpacity[lower(narrow(V_BSTR(&s)))] = std::clamp(float(toNumber(a[7])), 0.f, 1.f);
+            VariantClear(&s);
+        });
+        for (const char* quiet : {"updatematerialphysics", "getmaterial", "getmaterialphysics"})
+            globals.method(quiet, [](const Args&, VARIANT*) {});
+        globals.method("materialcolor", [](const Args&, VARIANT*) {});
+        globals.method("nudgesensorstatus", [](const Args&, VARIANT*) {});  // no accelerometer
+        globals.constant("showdt", 1);  // table settings are also visible on their own
+        for (const char* folder : {"userdirectory", "tablesdirectory", "scriptsdirectory"})
+            globals.property(folder, [](VARIANT* out) { setString(out, L""); });
+        globals.method("playsound", [this](const Args& a, VARIANT*) { sound(a, false); });
+        globals.method("stopsound", [this](const Args& a, VARIANT*) { sound(a, true); });
+        globals.method("playmusic", [this](const Args& a, VARIANT*) {
+            VARIANT text;
+            VariantInit(&text);
+            if (!a.empty() && SUCCEEDED(VariantChangeType(&text, const_cast<VARIANT*>(&a[0]), 0, VT_BSTR)) &&
+                V_BSTR(&text))
+                music(narrow(V_BSTR(&text)), a.size() > 1 ? toNumber(a[1]) : 1, false);
+            VariantClear(&text);
+        });
+        globals.method("endmusic", [this](const Args&, VARIANT*) { music("", 0, true); });
+        globals.property(
+            "musicvolume", [this](VARIANT* out) { setNumber(out, musicVolume); },
+            [this](const VARIANT& v) { music("", musicVolume = toNumber(v), false); });
+        // SaveValue(table, name, value) and LoadValue(table, name).
+        globals.method("savevalue", [this](const Args& a, VARIANT*) {
+            const std::string value = argument(a, 2);
+            if (values && a.size() > 2 && value.size() <= 4096 && values->size() < 1000)
+                (*values)[lower(argument(a, 0) + "/" + argument(a, 1))] = value;
+        });
+        globals.method("loadvalue", [this](const Args& a, VARIANT* out) {
+            std::string value;
+            if (values) {
+                const auto found = values->find(lower(argument(a, 0) + "/" + argument(a, 1)));
+                if (found != values->end()) value = found->second;
+            }
+            setString(out, widened(value).c_str());
+        });
+        globals.method("gettextfile", [this](const Args& a, VARIANT* out) {
+            VARIANT s;
+            VariantInit(&s);
+            std::string name;
+            if (!a.empty() && SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&a[0]), 0, VT_BSTR)))
+                name = narrow(V_BSTR(&s));
+            VariantClear(&s);
+            std::string text = readScript(name, table.directory);
+            // Enough of controller.vbs for tables without cabinet hardware.
+            if (text.empty() && lower(name) == "controller.vbs") text = kControllerStandIn;
+            if (text.empty() && reported.insert("missing " + name).second)
+                std::fprintf(stderr, "helper script %s not found (see tools/get-scripts.sh)\n", name.c_str());
+            setString(out, wide(text).c_str());
+        });
+        globals.method("msgbox", [](const Args& a, VARIANT* out) {
+            VARIANT s;
+            VariantInit(&s);
+            if (!a.empty() && SUCCEEDED(VariantChangeType(&s, const_cast<VARIANT*>(&a[0]), 0, VT_BSTR)))
+                std::fprintf(stderr, "table says: %s\n", narrow(V_BSTR(&s)).c_str());
+            VariantClear(&s);
+            setLong(out, 1);
+        });
+        globals.method("nudge", [this](const Args& a, VARIANT*) {
+            if (a.size() >= 2) physics.nudge(float(toNumber(a[0])), float(toNumber(a[1])));
+        });
+        globals.property("gametime", [this](VARIANT* out) { setLong(out, now); });
+        globals.property("activeball", [this](VARIANT* out) {
+            V_VT(out) = VT_DISPATCH;
+            V_DISPATCH(out) = ballObject(activeBall);
+        });
+        globals.method("getballs", [this](const Args&, VARIANT* out) {
+            const auto& balls = physics.balls();
+            SAFEARRAY* array = SafeArrayCreateVector(VT_VARIANT, 0, ULONG(balls.size()));
+            for (LONG i = 0; i < LONG(balls.size()); ++i) {
+                VARIANT v;
+                V_VT(&v) = VT_DISPATCH;
+                V_DISPATCH(&v) = ballObject(balls[size_t(i)].id);
+                SafeArrayPutElement(array, &i, &v);
+            }
+            V_VT(out) = VT_ARRAY | VT_VARIANT;
+            V_ARRAY(out) = array;
+        });
+    }
+
+    bool parse(const std::string& code) {
+        EXCEPINFO info{};
+        return SUCCEEDED(parser->ParseScriptText(wide(code).c_str(), nullptr, nullptr, nullptr, 0, 0,
+                                                 SCRIPTTEXT_ISVISIBLE, nullptr, &info));
+    }
+
+    bool start() {
+        static const bool initialised = [] {
+            memory = {};  // one table cannot see what another wrote
+            libwinevbs_callbacks_t callbacks{};
+            callbacks.create_object = createStandIn;
+            libwinevbs_init(&callbacks);
+            return true;
+        }();
+        (void)initialised;
+
+        setupGlobals();
+        named["vxglobals"] = &globals;
+        std::set<std::string> names;
+        for (int i = 0; i < int(table.items.size()); ++i) {
+            elements.push_back(std::make_unique<Element>());
+            setupElement(i);
+            const std::string name = lower(table.items[size_t(i)].name);
+            if (isIdentifier(name) && named.emplace(name, &elements.back()->object).second) names.insert(name);
+        }
+        Object& t = tableElement.object;
+        t.constant("showdt", 1);  // ask the table to use its on-screen score displays
+        t.constant("width", table.right - table.left);
+        t.constant("height", table.bottom - table.top);
+        t.preset("showdt", -1);
+        // Option(name, min, max, step, default, ...): we have no options menu, so
+        // every table setting keeps its default.
+        t.method("option", [](const Args& a, VARIANT* out) {
+            if (a.size() > 4) VariantCopyInd(out, const_cast<VARIANT*>(&a[4]));
+        });
+        if (named.emplace(lower(table.name), &t).second) names.insert(lower(table.name));
+
+        if (FAILED(CoCreateInstance(kVBScript, nullptr, CLSCTX_INPROC_SERVER, IID_IActiveScriptParse,
+                                    reinterpret_cast<void**>(&parser))) ||
+            FAILED(parser->QueryInterface(IID_IActiveScript, reinterpret_cast<void**>(&engine))))
+            return false;
+        engine->SetScriptSite(this);
+        parser->InitNew();
+        engine->AddNamedItem(L"vxglobals", SCRIPTITEM_ISVISIBLE | SCRIPTITEM_GLOBALMEMBERS);
+        for (const auto& [name, object] : named)
+            if (name != "vxglobals") engine->AddNamedItem(wide(name).c_str(), SCRIPTITEM_ISVISIBLE);
+        engine->SetScriptState(SCRIPTSTATE_STARTED);
+
+        // Collections become arrays, which is enough for "For Each".
+        for (const Collection& c : table.collections) {
+            std::string list;
+            for (const std::string& item : c.items)
+                if (names.count(lower(item))) list += (list.empty() ? "" : ",") + item;
+            if (isIdentifier(c.name) && !names.count(lower(c.name)))
+                parse("Dim " + c.name + "\n" + c.name + " = Array(" + list + ")\n");
+        }
+        // Every table object, for scripts that search through them.
+        if (lower(table.script).find("getelements") != std::string::npos) {
+            std::string all = "Function GetElements()\nDim a(), n\nReDim a(" + std::to_string(table.items.size()) + ")\nn = 0\n";
+            for (const Item& item : table.items)
+                if (names.count(lower(item.name))) all += "Set a(n) = " + item.name + ": n = n + 1\n";
+            parse(all + "ReDim Preserve a(n - 1)\nGetElements = a\nEnd Function\n");
+        }
+        const bool ok = parse(resolveMe(table.script, names));
+        engine->GetScriptDispatch(nullptr, &module);
+        if (!ok || !module) return false;
+
+        fire(table.name + "_Init");
+        for (const Item& item : table.items) fire(item.name + "_Init");
+        // Then the table puts its options into effect, as when a player opens them.
+        const int opening = 0;
+        fire(table.name + "_OptionEvent", &opening);
+        return true;
+    }
+
+    // Calls a Sub if the script defines it.
+    void fire(const std::string& name, const int* argument = nullptr) {
+        if (!module) return;
+        auto found = handlers.find(name);
+        if (found == handlers.end()) {
+            std::wstring w = wide(name);
+            LPOLESTR text = w.data();
+            DISPID id = DISPID_UNKNOWN;
+            if (FAILED(module->GetIDsOfNames(IID_NULL, &text, 1, 0, &id))) id = DISPID_UNKNOWN;
+            found = handlers.emplace(name, id).first;
+        }
+        if (found->second == DISPID_UNKNOWN) return;
+        VARIANT value;
+        VariantInit(&value);
+        if (argument) setLong(&value, *argument);
+        DISPPARAMS params{argument ? &value : nullptr, nullptr, argument ? 1u : 0u, 0};
+        EXCEPINFO info{};
+        module->Invoke(found->second, IID_NULL, 0, DISPATCH_METHOD, &params, nullptr, &info, nullptr);
+    }
+
+    void dispatch(const Event& event) {
+        const Item& item = table.items[size_t(event.item)];
+        activeBall = event.ball;
+        static const char* suffix[] = {"_Hit", "_Unhit", "_Slingshot", "_Spin"};
+        fire(item.name + suffix[event.type]);
+        if (event.type != Event::Hit) return;
+        for (const Collection& c : table.collections) {
+            if (!c.fireEvents) continue;
+            auto it = std::find(c.items.begin(), c.items.end(), item.name);
+            if (it == c.items.end()) continue;
+            const int index = int(it - c.items.begin());
+            fire(c.name + "_Hit", &index);
+        }
+    }
+
+    void tick() {
+        ++now;
+        for (size_t i = 0; i < elements.size(); ++i) {
+            Element& e = *elements[i];
+            if (!e.timerEnabled || now < e.due) continue;
+            // An interval below 1 means once per displayed frame.
+            e.due = now + (e.interval > 0 ? e.interval : 16);
+            fire(table.items[i].name + "_Timer");
+        }
+    }
+};
+
+Game::Game(const Table& table, bool useScript, std::string saveFile)
+    : table_(table), saveFile_(std::move(saveFile)) {
+    if (!saveFile_.empty()) save_.load(saveFile_);
+    saved_ = save_.text();
+    memory = {};
+    memory.content = save_.files;
+    const bool scripted = useScript && table.script.find_first_not_of(" \t\r\n") != std::string::npos;
+    physics_ = std::make_unique<Physics>(table, scripted);
+    if (!scripted) return;
+    houseRules_ = !hasOwnGame(table.script);
+    glf_ = lower(table.script).find("glf_gamestarted") != std::string::npos;
+    rom::stop();
+    romStarted = false;
+    romWanted.clear();
+    romGame = romName(table.script);
+    if (!rom::available(romGame)) romGame.clear();
+    script_ = std::make_unique<Script>(table, *physics_);
+    script_->values = &save_.values;
+    const bool loaded = script_->start();
+    if (romStarted) houseRules_ = false;  // the machine keeps the rules
+    if (!loaded) {
+        std::fprintf(stderr, "the table script failed to load; playing without it\n");
+        script_.reset();
+        physics_ = std::make_unique<Physics>(table);
+        houseRules_ = true;
+    }
+}
+
+Game::~Game() {
+    if (!saveFile_.empty()) {
+        if (script_) script_->fire(table_.name + "_Exit");  // where many tables save
+        persist();
+    }
+    rom::stop();
+}
+
+// Writes the file if what it should hold has changed.
+void Game::persist() {
+    if (saveFile_.empty()) return;
+    if (script_) {
+        // High scores and settings are text; the rest a table writes is its
+        // working files and logs.
+        for (const auto& [name, content] : memory.content) {
+            const std::string end = name.size() > 4 ? name.substr(name.size() - 4) : std::string();
+            if ((end == ".txt" || end == ".ini") && !content.empty() && content.size() <= Save::kLargest)
+                save_.files[name] = content;
+        }
+    }
+    const std::string text = save_.text();
+    if (text == saved_) return;
+    if (Save::store(saveFile_, text)) saved_ = text;
+    else std::fprintf(stderr, "cannot save to %s\n", saveFile_.c_str());
+}
+
+void Game::step() {
+    if (++stepped_ % 5000 == 0) persist();
+    const size_t sounded = scriptSounds();
+    const int drained = physics_->drains(), created = physics_->created();
+    physics_->step();
+    const auto events = physics_->takeEvents();
+    if (houseRules_ && !over())
+        for (const Event& e : events) award(e);
+    if (!script_) {
+        ++clock_;
+        flashUntil_.resize(table_.items.size(), 0);
+        for (const Event& e : events)  // the lamps around whatever was struck
+            for (size_t i = 0; i < table_.items.size(); ++i) {
+                const Item& lamp = table_.items[i];
+                const Vec2 at = table_.items[size_t(e.item)].center;
+                if (lamp.type == ItemType::Light && std::hypot(lamp.center.x - at.x, lamp.center.y - at.y) < 150)
+                    flashUntil_[i] = clock_ + 600;
+            }
+    }
+    if (script_) {
+        for (const Event& e : events) script_->dispatch(e);
+        script_->tick();
+        // Tables built on the "GLF" framework keep the score in script variables
+        // and show it on a second screen, which we put in the score bar.
+        if (glf_ && ++sinceStatus_ >= 200) {
+            sinceStatus_ = 0;
+            if (evaluate("glf_gameStarted") != 0) {
+                status_ = "BALL " + std::to_string(long(evaluate("GetPlayerState(GLF_CURRENT_BALL)"))) +
+                          "   SCORE " + std::to_string(long(evaluate("GetPlayerState(GLF_SCORE)")));
+                played_ = status_;
+            } else {
+                status_ = played_.empty() ? "PRESS 1 TO START" : "GAME OVER   1 START";
+            }
+        }
+    }
+    if (!houseRules_) return;
+    if (script_) searchHoles(events);
+    rollEffects(sounded);
+    // These tables hand what happens to a game ROM before getting to their
+    // sounds, so play those here, unless the script did play one.
+    if (!over() && !scriptSounded(sounded)) {
+        for (const Event& e : events) eventEffect(e);
+        const float middle = (table_.left + table_.right) / 2;
+        if (physics_->drains() > drained) effect({"drain", "fx_drain"}, middle, 0.8f);
+        if (physics_->created() > created) effect({"ballrelease", "ball_release", "fx_ballrel"}, table_.right, 0.8f);
+    }
+    // A turn ends when a ball drains and either a fresh one is served or none
+    // is left; draining one of several is not the end of it.
+    if (!over() && physics_->drains() > drained && (physics_->created() > created || physics_->balls().empty())) {
+        if (++ball_ > kBalls) {
+            for (Key k : {Key::LeftFlipper, Key::RightFlipper}) send(k, false);
+            newBest_ = save_.record(score_);
+            persist();
+        }
+    }
+    if (over()) physics_->clearBalls();
+}
+
+// Practice mode has no machine to fire the coils, so a ball caught in a hole
+// during play is thrown back out after a moment.
+void Game::searchHoles(const std::vector<Event>& events) {
+    constexpr int kWait = 2000;  // ms
+    ++clock_;
+    for (const Event& e : events) {
+        const Item& it = table_.items[size_t(e.item)];
+        // Holes at the foot of the table are the drain and the trough.
+        if (e.type == Event::Hit && it.type == ItemType::Kicker && it.center.y < table_.bottom * 0.85f)
+            caught_[e.item].since = clock_;
+    }
+    for (auto& [item, hole] : caught_) {
+        if (!hole.since || clock_ - hole.since < kWait) continue;
+        hole.since = 0;
+        if (!physics_->ballCount(item)) continue;  // the script dealt with it
+        // Toward the flippers first; elsewhere if the ball keeps coming back.
+        constexpr float kDirections[] = {170, 190, 135, 225, 30, 330};
+        physics_->kick(item, kDirections[hole.kicks++ % 6], 9);
+        effect({"saucer_kick", "kickerkick", "popper_ball", "popper", "fx_kicker", "fx_popper", "fx_holekick",
+                "fx_solenoid", "solenoid"},
+               table_.items[size_t(item)].center.x, 0.8f);
+    }
+}
+
+void Game::award(const Event& e) {
+    const ItemType type = table_.items[size_t(e.item)].type;
+    if (e.type == Event::Slingshot) score_ += 10;
+    else if (e.type == Event::Spin) score_ += 10;
+    else if (e.type != Event::Hit) return;
+    else if (type == ItemType::Bumper || type == ItemType::Trigger) score_ += 100;
+    else if (type == ItemType::HitTarget) score_ += 500;
+    else if (type == ItemType::Wall) score_ += 50;
+    else if (type == ItemType::Kicker) {
+        std::string name = table_.items[size_t(e.item)].name;
+        if (lower(name).find("drain") == std::string::npos) score_ += 1000;
+    }
+}
+
+void Game::key(Key key, bool down) {
+    if (key == Key::Plunger && (!down || launchSince_ < 0)) launchSince_ = down ? stepped_ : -1;
+    if (over()) return;
+    const size_t sounded = scriptSounds();
+    send(key, down);
+    if (houseRules_ && !scriptSounded(sounded)) keyEffect(key, down);
+}
+
+size_t Game::scriptSounds() const { return script_ ? script_->sounds.size() : 0; }
+
+// Whether the script has asked for a one-off sound since. Loops, such as a ball
+// rolling, go on whatever happens and do not count.
+bool Game::scriptSounded(size_t since) const {
+    for (size_t i = since; i < scriptSounds(); ++i) {
+        const SoundRequest& s = script_->sounds[i];
+        if (!s.music && !s.stop && !s.reuse && s.loops == 0) return true;
+    }
+    return false;
+}
+
+// Plays the first of these that the table holds. A name stands for all its
+// numbered takes: "sling_l" for "sling_l1", "sling_l2" and so on.
+void Game::effect(std::initializer_list<const char*> names, float x, float volume) {
+    const auto last = heard_.find(*names.begin());
+    if (last != heard_.end() && stepped_ - last->second < 60) return;
+    for (const std::string name : names) {
+        std::vector<const std::string*> takes;
+        for (const auto& [key, data] : table_.sounds) {
+            const size_t end = key.find_last_not_of("0123456789_ ");
+            if (end != std::string::npos && key.compare(0, end + 1, name) == 0) takes.push_back(&key);
+        }
+        if (takes.empty()) continue;
+        SoundRequest s;
+        s.name = *takes[take_++ % takes.size()];
+        s.volume = volume;
+        const float half = std::max(1.f, (table_.right - table_.left) / 2);
+        s.pan = std::clamp((x - table_.left - half) / half, -1.f, 1.f) * 0.7f;
+        effects_.push_back(s);
+        heard_[*names.begin()] = stepped_;
+        return;
+    }
+}
+
+// The rumble of each ball, louder and higher the faster it goes. A table holds
+// several takes of it, so that balls do not have to share one.
+void Game::rollEffects(size_t sounded) {
+    for (size_t i = sounded; i < scriptSounds(); ++i) {
+        const SoundRequest& s = script_->sounds[i];
+        if ((s.reuse || s.loops != 0) && s.name.find("ballroll") != std::string::npos) scriptRolls_ = true;
+    }
+    if (scriptRolls_ || stepped_ % 20) return;
+    std::vector<const std::string*> takes;
+    for (const std::string name : {"ballroll", "fx_ballrolling", "ballrolling"}) {
+        for (const auto& [key, data] : table_.sounds) {
+            const size_t end = key.find_last_not_of("0123456789_ ");
+            if (end != std::string::npos && key.compare(0, end + 1, name) == 0) takes.push_back(&key);
+        }
+        if (!takes.empty()) break;
+    }
+    if (takes.empty()) return;
+    constexpr float kSlowest = 80, kLoudest = 2000;  // units a second
+    std::map<std::string, std::pair<float, float>> wanted;  // speed and place, by take
+    for (const Ball& ball : physics_->balls()) {
+        const float speed = std::hypot(ball.vel.x, ball.vel.y);
+        if (ball.heldBy >= 0 || speed < kSlowest) continue;
+        auto& loudest = wanted[*takes[size_t(ball.id) % takes.size()]];
+        if (speed > loudest.first) loudest = {speed, ball.pos.x};
+    }
+    const float half = std::max(1.f, (table_.right - table_.left) / 2);
+    for (const auto& [name, ball] : wanted) {
+        SoundRequest s;
+        s.name = name;
+        s.loops = -1;
+        s.reuse = true;
+        s.volume = 0.5f * std::min(1.f, ball.first / kLoudest);
+        s.pan = std::clamp((ball.second - table_.left - half) / half, -1.f, 1.f) * 0.7f;
+        s.pitch = std::min(ball.first, 2.f * kLoudest);
+        effects_.push_back(s);
+        rolling_.insert(name);
+    }
+    for (auto it = rolling_.begin(); it != rolling_.end();) {
+        if (wanted.count(*it)) {
+            ++it;
+            continue;
+        }
+        SoundRequest s;
+        s.name = *it;
+        s.stop = true;
+        effects_.push_back(s);
+        it = rolling_.erase(it);
+    }
+}
+
+void Game::eventEffect(const Event& e) {
+    const Item& it = table_.items[size_t(e.item)];
+    const float x = it.center.x;
+    const bool left = x < (table_.left + table_.right) / 2;
+    if (e.type == Event::Slingshot) {
+        if (left)
+            effect({"sling_l", "leftslingshot", "left_slingshot", "fx_slingshot", "slingshot"}, table_.left, 0.8f);
+        else
+            effect({"sling_r", "rightslingshot", "right_slingshot", "fx_slingshot", "slingshot"}, table_.right, 0.8f);
+        return;
+    }
+    if (e.type == Event::Spin) effect({"spinner", "fx_spinner"}, x);
+    if (e.type != Event::Hit) return;
+    switch (it.type) {
+        case ItemType::Bumper:
+            effect({"bumpers_top", "bumpers_middle", "bumpers_bottom", "leftjet", "fx_bumper"}, x, 0.8f);
+            break;
+        case ItemType::HitTarget:
+            if (physics_->dropped(e.item))
+                effect({"drop_target_down", "droptarget_down", "dtdrop", "fx_droptarget", "dropdown"}, x);
+            else
+                effect({"target_hit", "target", "droptargethit", "fx_target"}, x);
+            break;
+        case ItemType::Trigger: effect({"rollover", "fx_sensor"}, x, 0.4f); break;
+        case ItemType::Gate: effect({"gate", "fx_gate"}, x, 0.4f); break;
+        case ItemType::Kicker: {
+            const std::string name = lower(it.name);
+            if (name.find("drain") == std::string::npos && name.find("trough") == std::string::npos)
+                effect({"saucer_enter", "kickerenter", "kicker_enter_center", "fx_hole_enter", "fx_kicker_enter",
+                        "fx_hole"},
+                       x);
+            break;
+        }
+        case ItemType::Wall:
+        case ItemType::Rubber:
+            effect({"rubber_strong", "rubber_hit", "rubber", "fx_rubber_band", "fx_rubber"}, x, 0.4f);
+            break;
+        default: break;
+    }
+}
+
+void Game::keyEffect(Key key, bool down) {
+    const float middle = (table_.left + table_.right) / 2;
+    switch (key) {
+        case Key::LeftFlipper:
+            if (down) effect({"flipper_l", "flipperupleft", "fx_flipperup", "flip_hit"}, table_.left, 0.8f);
+            else effect({"flipper_left_down", "fx_flipperdown", "flipperdown"}, table_.left, 0.5f);
+            break;
+        case Key::RightFlipper:
+            if (down) effect({"flipper_r", "flipperuprightboth", "fx_flipperup", "flip_hit"}, table_.right, 0.8f);
+            else effect({"flipper_right_down", "fx_flipperdown", "flipperdown"}, table_.right, 0.5f);
+            break;
+        case Key::Plunger:
+            if (down) effect({"plunger_pull", "plungerpull", "fx_plungerpull"}, table_.right);
+            else effect({"plunger_release_ball", "fx_plunger", "plunger", "plungercatapult"}, table_.right, 0.8f);
+            break;
+        case Key::Start: if (down) effect({"start_button"}, middle); break;
+        case Key::Coin: if (down) effect({"coin_in", "fx_coin", "coin"}, middle); break;
+        default: break;
+    }
+}
+
+void Game::send(Key key, bool down) {
+    if (script_) {
+        int code = 0;
+        switch (key) {
+            case Key::LeftFlipper: code = Script::kLeftKey; break;
+            case Key::RightFlipper: code = Script::kRightKey; break;
+            case Key::Plunger: code = Script::kPlungerKey; break;
+            case Key::LeftNudge: code = Script::kLeftTiltKey; break;
+            case Key::RightNudge: code = Script::kRightTiltKey; break;
+            case Key::CenterNudge: code = Script::kCenterTiltKey; break;
+            case Key::Start:
+                code = Script::kStartKey;
+                if (down && coin_) startedAt_ = script_->now, coin_ = false;
+                break;
+            case Key::Coin:
+                code = Script::kCoinKey;
+                coin_ = coin_ || down;
+                break;
+        }
+        script_->fire(table_.name + (down ? "_KeyDown" : "_KeyUp"), &code);
+        return;
+    }
+    switch (key) {
+        case Key::Plunger: physics_->setPlunger(down); break;
+        case Key::LeftNudge: if (down) physics_->nudge(90, 2); break;
+        case Key::RightNudge: if (down) physics_->nudge(270, 2); break;
+        case Key::CenterNudge: if (down) physics_->nudge(0, 2); break;
+        case Key::LeftFlipper:
+        case Key::RightFlipper:
+            for (const Flipper& f : physics_->flippers())
+                if (f.left == (key == Key::LeftFlipper)) physics_->setFlipper(f.item, down);
+            break;
+        default: break;
+    }
+}
+
+void Game::musicEnded() {
+    if (script_) script_->fire(table_.name + "_MusicDone");
+}
+
+std::vector<SoundRequest> Game::takeSounds() {
+    std::vector<SoundRequest> all = script_ ? std::exchange(script_->sounds, {}) : std::vector<SoundRequest>{};
+    all.insert(all.end(), effects_.begin(), effects_.end());
+    effects_.clear();
+    return all;
+}
+
+bool Game::romRunning() const { return rom::running(); }
+
+void Game::pause(bool on) { rom::pause(on); }
+
+std::vector<std::string> Game::display() const {
+    if (rom::running()) return {};  // it has its own display
+    if (houseRules_) {
+        const std::string points = "SCORE " + std::to_string(score_);
+        const std::string record = "BEST " + std::to_string(best());
+        if (over())
+            return {"GAME OVER   " + points,
+                    newBest_ ? "NEW HIGH SCORE!  PRESS 1" : (best() ? record + "   " : "") + "PRESS 1 TO PLAY"};
+        std::vector<std::string> lines{"BALL " + std::to_string(ball_) + "/" + std::to_string(kBalls) + "   " + points};
+        if (best()) lines.push_back(record);
+        return lines;
+    }
+    if (script_ && !status_.empty()) return {status_};
+    // The table keeps its own score: show what it writes to its displays.
+    std::vector<std::string> lines;
+    std::string reels;
+    bool hasReels = false;
+    for (size_t i = 0; script_ && i < table_.items.size(); ++i) {
+        const Item& it = table_.items[i];
+        const auto& e = *script_->elements[i];
+        if (it.type == ItemType::TextBox && !e.text.empty() && lines.size() < 3) lines.push_back(e.text);
+        // Reels that stand at zero, such as those of other players, are left out.
+        if (it.type == ItemType::Reel) {
+            hasReels = true;
+            if (e.visible && e.value != 0) reels += (reels.empty() ? "" : "   ") + std::to_string(long(e.value));
+        }
+    }
+    if (hasReels) lines.insert(lines.begin(), reels.empty() ? "0" : reels);
+    // Such a table stays dead until it has a coin and Start, so say so.
+    const bool waiting = script_ && physics_->balls().empty();
+    if (waiting && startedAt_ >= 0 && script_->now - startedAt_ < 10000)
+        lines.push_back("GET READY");
+    else if (waiting || lines.empty())
+        lines.push_back("5 COIN   1 START");
+    return lines;
+}
+
+void Game::newBall() {
+    if (!script_) physics_->resetBall();
+}
+
+bool Game::lit(int item) const {
+    if (script_) {
+        const auto& e = *script_->elements[size_t(item)];
+        if (e.light == 0 || brightness(item) <= 0.02f) return false;
+        if (e.light != 2 || e.pattern.empty()) return true;  // 2 blinks
+        const long step = script_->now / std::max(1L, long(e.interval_));
+        return e.pattern[size_t(step) % e.pattern.size()] != '0';
+    }
+    // No script to run the lamps, as with tables whose rules are in a ROM:
+    // general lighting stays on and the inserts, named L and a number, chase.
+    const std::string name = lower(table_.items[size_t(item)].name);
+    if (name.rfind("gi", 0) == 0) return true;
+    if (name.size() < 2 || name[0] != 'l' || !std::isdigit(static_cast<unsigned char>(name[1]))) return false;
+    if (size_t(item) < flashUntil_.size() && flashUntil_[size_t(item)] > clock_) return true;
+    return (clock_ / 400 + item) % 6 == 0;
+}
+Look Game::look(int item) const {
+    Look l;
+    if (!script_) return l;
+    const auto& e = *script_->elements[size_t(item)];
+    if (!script_->materialOpacity.empty() && !e.material.empty()) {
+        std::string name = e.material;
+        for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+        const auto found = script_->materialOpacity.find(name);
+        if (found != script_->materialOpacity.end()) l.opacity = found->second;
+    }
+    // Glow counts from where the script first left it dim.
+    l.glow = std::clamp((e.glow - 0.3f) / 4, 0.f, 0.6f);
+    return l;
+}
+Flash Game::flash(int item) const {
+    const Item& it = table_.items[size_t(item)];
+    if (!script_) return {it.visible ? std::clamp(it.alpha / 100, 0.f, 1.f) : 0, it.color};
+    const auto& e = *script_->elements[size_t(item)];
+    return {e.visible ? std::clamp(e.opacity / 100, 0.f, 1.f) * std::clamp(e.brightness, 0.f, 1.f) : 0, e.color};
+}
+float Game::swing(int item) const { return physics_->swingAngle(item); }
+unsigned Game::moves(int item) const { return script_ ? script_->elements[size_t(item)]->moves : 0; }
+void Game::pose(Item& item, int index) const {
+    if (!script_) return;
+    const float* p = script_->elements[size_t(index)]->pose;
+    const float frame = script_->elements[size_t(index)]->frame;
+    if (frame >= 0 && !item.frames.empty()) {
+        const size_t last = item.frames.size() - 1;
+        const size_t a = std::min(size_t(frame), last), b = std::min(a + 1, last);
+        const float k = std::clamp(frame - float(a), 0.f, 1.f);
+        for (size_t i = 0; i < item.mesh.vertices.size() && i < item.frames[a].size(); ++i) {
+            const FrameVertex &from = item.frames[a][i], &to = item.frames[b][i];
+            MeshVertex& v = item.mesh.vertices[i];
+            const auto mix = [k](float x, float y) { return x + (y - x) * k; };
+            v.x = mix(from.x, to.x), v.y = mix(from.y, to.y), v.z = mix(from.z, to.z);
+            v.nx = mix(from.nx, to.nx), v.ny = mix(from.ny, to.ny), v.nz = mix(from.nz, to.nz);
+        }
+    }
+    for (int i = 0; i < 9; ++i) item.rotTra[i] = p[i];
+    item.center = {p[9], p[10]};
+    item.z = p[11];
+    for (int i = 0; i < 3; ++i) item.size[i] = p[12 + i];
+}
+float Game::launchPull() const {
+    return launchSince_ < 0 ? 0.f : std::min(1.f, float(stepped_ - launchSince_) / 800.f);
+}
+float Game::brightness(int item) const {
+    return script_ ? std::clamp(script_->elements[size_t(item)]->brightness, 0.f, 1.f) : 1.f;
+}
+bool Game::visible(int item) const {
+    return script_ ? script_->elements[size_t(item)]->visible : table_.items[size_t(item)].visible;
+}
+bool Game::changed(int item) const { return script_ && script_->elements[size_t(item)]->changed; }
+std::string Game::image(int item) const {
+    return script_ ? script_->elements[size_t(item)]->image : std::string();
+}
+unsigned Game::changes() const { return script_ ? script_->visibilityChanges : 0; }
+uint32_t Game::lampColor(int item, bool full) const {
+    if (!script_) return full ? table_.items[size_t(item)].color2 : table_.items[size_t(item)].color;
+    const auto& e = *script_->elements[size_t(item)];
+    return full ? e.color2 : e.color;
+}
+int Game::scriptErrors() const { return script_ ? script_->errors : 0; }
+
+double Game::evaluate(const char* expression) {
+    if (!script_) return 0;
+    VARIANT result;
+    VariantInit(&result);
+    EXCEPINFO info{};
+    script_->parser->ParseScriptText(wide(expression).c_str(), nullptr, nullptr, nullptr, 0, 0,
+                                     SCRIPTTEXT_ISEXPRESSION, &result, &info);
+    const double value = toNumber(result);
+    VariantClear(&result);
+    return value;
+}

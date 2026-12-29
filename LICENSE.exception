@@ -1,0 +1,21 @@
+VXPinball PinMAME linking exception
+
+VXPinball is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 2 of the License, or (at your option) any later
+version (see LICENSE), with the following additional permission.
+
+As a special exception, the copyright holders of VXPinball give you permission
+to link or combine VXPinball with PinMAME (including its library, libpinmame,
+and modified versions of it under PinMAME's licence), and to convey the
+resulting work. The terms of the GNU General Public License, including the
+requirement to license the whole work under it, do not apply to PinMAME.
+
+You must still follow the GNU General Public License for VXPinball itself and
+for all other code covered by it, and PinMAME's own licence for PinMAME. Parts
+of PinMAME are under the "old MAME" licence, which among other things forbids
+selling it; this exception grants no rights to PinMAME.
+
+If you modify VXPinball, you may extend this exception to your version, but you
+are not obliged to. If you do not wish to do so, delete this exception from
+your version.

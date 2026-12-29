@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
+#include <SDL.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+#include "audio.hpp"
+#include "font.hpp"
+#include "game.hpp"
+#include "gamepad.hpp"
+#include "rom.hpp"
+#include "table.hpp"
+#include "view.hpp"
+
+namespace {
+namespace fs = std::filesystem;
+
+struct Options {
+    std::string screenshot;
+    bool useScript = true, mute = false, unlit = false, started = false;
+    int warmup = 0;  // milliseconds to simulate before the first frame
+    bool paused = false;  // with the menu up
+    std::string saves;    // folder for what tables remember; empty keeps nothing
+};
+
+bool saveScreenshot(SDL_Renderer* renderer, const std::string& path) {
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(renderer, &w, &h);
+    SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    const bool saved = s && !SDL_RenderReadPixels(renderer, nullptr, s->format->format, s->pixels, s->pitch) &&
+                       !SDL_SaveBMP(s, path.c_str());
+    if (!saved) std::fprintf(stderr, "screenshot failed: %s\n", SDL_GetError());
+    SDL_FreeSurface(s);
+    return saved;
+}
+
+// Shown while a table is read and prepared, which can take several seconds.
+void loading(SDL_Renderer* renderer, const std::string& name, const char* stage, int step) {
+    constexpr int kSteps = 3;
+    SDL_PumpEvents();  // or the desktop may think the program has hung
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(renderer, &w, &h);
+    SDL_SetRenderDrawColor(renderer, 12, 12, 18, 255);
+    SDL_RenderClear(renderer);
+    const float dot = std::max(2.f, std::floor(std::min(float(w) / 200, float(h) / 400)));
+    const size_t columns = std::max<size_t>(1, size_t((float(w) - 8 * dot) / (6 * dot)));
+    const auto line = [&](const std::string& text, float y) {
+        const std::string shown = text.substr(0, columns);
+        drawText(renderer, shown, (float(w) - 6 * dot * float(shown.size())) / 2, y, dot);
+    };
+    const float middle = float(h) / 2;
+    SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+    line("LOADING", middle - 30 * dot);
+    SDL_SetRenderDrawColor(renderer, 210, 210, 220, 255);
+    for (size_t at = 0, row = 0; at < name.size() && row < 3; at += columns, ++row)  // long names wrap
+        line(name.substr(at, columns), middle - 16 * dot + float(row) * 10 * dot);
+    const SDL_FRect frame{float(w) * 0.15f, middle + 20 * dot, float(w) * 0.7f, 6 * dot};
+    SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
+    SDL_RenderDrawRectF(renderer, &frame);
+    const SDL_FRect done{frame.x, frame.y, frame.w * float(step) / (kSteps + 1), frame.h};
+    SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+    SDL_RenderFillRectF(renderer, &done);
+    SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
+    line(stage, frame.y + 14 * dot);
+    SDL_RenderPresent(renderer);
+}
+
+// What the player set, remembered between runs. level is how far the table is
+// zoomed in: the window's width decides, and zooming with
+// the keys sets the width to match, up to that of the screen. In full screen
+// the width is fixed, and the zoom sets how wide the black bars are.
+struct Settings {
+    float level = 1;       // 1 shows the whole table
+    std::string file;      // where it is remembered; empty not to
+    Uint32 settling = 0;   // until then, size changes are our own doing
+    int sound = 10, music = 10;  // volumes, out of 10
+    bool fullscreen = false, lighting = true;
+    std::string table;  // the file name of the one last played
+
+    void load() {
+        if (char* folder = SDL_GetPrefPath("VXPinball", "VXPinball")) {
+            file = std::string(folder) + "settings.txt";
+            SDL_free(folder);
+        }
+        if (FILE* f = file.empty() ? nullptr : std::fopen(file.c_str(), "r")) {
+            char line[1024];
+            while (std::fgets(line, sizeof line, f)) {
+                std::string name(line, std::strcspn(line, "\r\n"));
+                const size_t equals = name.find('=');
+                if (equals == std::string::npos) continue;
+                const std::string text = name.substr(equals + 1);
+                const double value = std::atof(text.c_str());
+                name.erase(equals);
+                if (name == "zoom" && value >= 1 && value <= 20) level = float(value);
+                else if (name == "sound" && value >= 0 && value <= 10) sound = int(value);
+                else if (name == "music" && value >= 0 && value <= 10) music = int(value);
+                else if (name == "fullscreen") fullscreen = value != 0;
+                else if (name == "lighting") lighting = value != 0;
+                else if (name == "table") table = text;
+            }
+            std::fclose(f);
+        }
+    }
+
+    void save() const {
+        FILE* f = file.empty() ? nullptr : std::fopen(file.c_str(), "w");
+        if (!f) return;
+        std::fprintf(f, "zoom=%.3f\nsound=%d\nmusic=%d\nfullscreen=%d\nlighting=%d\ntable=%s\n", double(level), sound, music,
+                     int(fullscreen), int(lighting), table.c_str());
+        std::fclose(f);
+    }
+
+    static bool full(SDL_Window* window) { return SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN; }
+    static bool fixed(SDL_Window* window) { return full(window) || (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED); }
+
+    static SDL_Rect screen(SDL_Window* window) {
+        SDL_Rect usable{};
+        SDL_GetDisplayUsableBounds(std::max(0, SDL_GetWindowDisplayIndex(window)), &usable);
+        return usable;
+    }
+
+    // Takes the level from the window, after the player resized or maximised it.
+    void read(SDL_Renderer* renderer, const View& view) {
+        // In full screen the width is the screen's, whatever the settings.
+        if (full(SDL_RenderGetWindow(renderer)) || SDL_GetTicks() < settling) return;
+        int w = 0, h = 0;
+        SDL_GetRendererOutputSize(renderer, &w, &h);
+        level = w / view.wholeWidth(h);
+        if (level < 1.02f) level = 1;
+    }
+
+    // Makes the window as wide as the level asks for, if its width is ours to set.
+    void fit(SDL_Renderer* renderer, const View& view) {
+        SDL_Window* window = SDL_RenderGetWindow(renderer);
+        settling = SDL_GetTicks() + 500;
+        if (fixed(window)) return;
+        int w = 0, h = 0, windowWidth = 0, windowHeight = 0;
+        SDL_GetRendererOutputSize(renderer, &w, &h);
+        SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+        // Window sizes and drawn pixels differ on a scaled desktop.
+        const float pixels = windowWidth > 0 ? float(w) / windowWidth : 1;
+        const SDL_Rect usable = screen(window);
+        int left = 0, right = 0;
+        SDL_GetWindowBordersSize(window, nullptr, &left, nullptr, &right);
+        int wanted = int(std::lround(view.wholeWidth(h) / pixels * level));
+        if (usable.w > 0) wanted = std::min(wanted, usable.w - left - right);
+        if (wanted <= 0 || wanted == windowWidth) return;
+        int x = 0, y = 0;
+        SDL_GetWindowPosition(window, &x, &y);
+        SDL_SetWindowSize(window, wanted, windowHeight);
+        if (usable.w > 0)
+            SDL_SetWindowPosition(window, std::clamp(x - (wanted - windowWidth) / 2, usable.x,
+                                                     std::max(usable.x, usable.x + usable.w - wanted)), y);
+    }
+
+    void change(SDL_Renderer* renderer, const View& view, float factor) {
+        SDL_Window* window = SDL_RenderGetWindow(renderer);
+        int w = 0, h = 0, windowWidth = 0, windowHeight = 0;
+        SDL_GetRendererOutputSize(renderer, &w, &h);
+        SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+        const float pixels = windowWidth > 0 ? float(w) / windowWidth : 1;
+        const float across = full(window) ? float(w) : screen(window).w * pixels;
+        level = std::clamp(level * factor, 1.f, std::max(1.f, across / view.wholeWidth(h)));
+        if (level < 1.02f) level = 1;
+        fit(renderer, view);
+    }
+};
+
+// Alt+Enter switches between a window and the full screen.
+bool fullscreenKey(const SDL_Event& e) {
+    return e.type == SDL_KEYDOWN && (e.key.keysym.mod & KMOD_ALT) &&
+           (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER);
+}
+
+void toggleFullscreen(SDL_Window* window, Settings& settings) {
+    settings.fullscreen = !Settings::full(window);
+    settings.settling = SDL_GetTicks() + 500;
+    SDL_SetWindowFullscreen(window, settings.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+}
+
+// A key or gamepad press as it means in a menu.
+enum class Nav { None, Up, Down, Left, Right, Accept, Back, Start };
+
+Nav navigation(const SDL_Event& e) {
+    if (e.type == SDL_KEYDOWN) {
+        switch (e.key.keysym.sym) {
+            case SDLK_UP:
+            case SDLK_LSHIFT: return Nav::Up;
+            case SDLK_DOWN:
+            case SDLK_RSHIFT: return Nav::Down;
+            case SDLK_LEFT: return Nav::Left;
+            case SDLK_RIGHT: return Nav::Right;
+            case SDLK_RETURN:
+            case SDLK_KP_ENTER:
+            case SDLK_SPACE: return e.key.repeat ? Nav::None : Nav::Accept;
+            case SDLK_ESCAPE: return e.key.repeat ? Nav::None : Nav::Back;
+            default: return Nav::None;
+        }
+    }
+    if (e.type != SDL_CONTROLLERBUTTONDOWN) return Nav::None;
+    switch (e.cbutton.button) {
+        case SDL_CONTROLLER_BUTTON_DPAD_UP:
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return Nav::Up;
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return Nav::Down;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return Nav::Left;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return Nav::Right;
+        case SDL_CONTROLLER_BUTTON_A: return Nav::Accept;
+        case SDL_CONTROLLER_BUTTON_B: return Nav::Back;
+        case SDL_CONTROLLER_BUTTON_START: return Nav::Start;
+        default: return Nav::None;
+    }
+}
+
+// Draws a titled list with one entry picked out, scrolled to keep it in view.
+// Over a game it goes on a darkened strip.
+void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vector<std::string>& entries, int selected,
+              const std::string& footer, bool overGame) {
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(renderer, &w, &h);
+    if (overGame) {
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, 8, 8, 14, 215);
+        const SDL_FRect all{0, 0, float(w), float(h)};
+        SDL_RenderFillRectF(renderer, &all);
+    } else {
+        SDL_SetRenderDrawColor(renderer, 12, 12, 18, 255);
+        SDL_RenderClear(renderer);
+    }
+    const float dot = std::max(2.f, std::floor(std::min(float(w) / 200, float(h) / 400)));
+    const float row = 14 * dot;
+    const size_t columns = std::max<size_t>(1, size_t((float(w) - 8 * dot) / (6 * dot)));
+    const auto line = [&](const std::string& text, float y) {
+        const std::string shown = text.substr(0, columns);
+        drawText(renderer, shown, (float(w) - 6 * dot * float(shown.size())) / 2, y, dot);
+    };
+    SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+    line(title, row);
+    const int count = int(entries.size());
+    const int rows = std::max(1, int(float(h) / row) - 6);
+    const int first = std::clamp(selected - rows / 2, 0, std::max(0, count - rows));
+    float y = 3 * row;
+    for (int i = first; i < std::min(count, first + rows); ++i, y += row) {
+        if (i == selected) {
+            SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+            const SDL_FRect back{2 * dot, y - 3 * dot, float(w) - 4 * dot, 13 * dot};
+            SDL_RenderFillRectF(renderer, &back);
+            SDL_SetRenderDrawColor(renderer, 12, 12, 18, 255);
+        } else {
+            SDL_SetRenderDrawColor(renderer, 210, 210, 220, 255);
+        }
+        line(entries[size_t(i)], y);
+    }
+    SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
+    line(footer, float(h) - row);
+}
+
+// The pause menu's entries, in order.
+enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, Tables, Entries };
+
+std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen) {
+    const std::string zoom = s.level > 1 ? std::to_string(int(std::lround(s.level * 100))) + "%" : "OFF";
+    return {"RESUME",
+            "RESTART TABLE",
+            "ZOOM: " + zoom,
+            std::string("FULL SCREEN: ") + (fullscreen ? "ON" : "OFF"),
+            "SOUND: " + std::to_string(s.sound),
+            "MUSIC: " + std::to_string(s.music),
+            std::string("LIGHTING: ") + (s.lighting ? "ON" : "OFF"),
+            "CHOOSE ANOTHER TABLE"};
+}
+
+// The game key a keyboard key or gamepad button stands for, if any.
+bool gameKey(const SDL_Event& e, Key& key) {
+    if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+        switch (e.key.keysym.sym) {
+            case SDLK_LSHIFT: key = Key::LeftFlipper; return true;
+            case SDLK_RSHIFT: key = Key::RightFlipper; return true;
+            case SDLK_RETURN:
+            case SDLK_SPACE:
+            case SDLK_DOWN: key = Key::Plunger; return true;
+            case SDLK_z: key = Key::LeftNudge; return true;
+            case SDLK_SLASH: key = Key::RightNudge; return true;
+            case SDLK_UP: key = Key::CenterNudge; return true;
+            case SDLK_KP_1:
+            case SDLK_1: key = Key::Start; return true;
+            case SDLK_KP_5:
+            case SDLK_5: key = Key::Coin; return true;
+            default: return false;
+        }
+    }
+    if (e.type != SDL_CONTROLLERBUTTONDOWN && e.type != SDL_CONTROLLERBUTTONUP) return false;
+    switch (e.cbutton.button) {
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: key = Key::LeftFlipper; return true;
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: key = Key::RightFlipper; return true;
+        case SDL_CONTROLLER_BUTTON_A:
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: key = Key::Plunger; return true;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: key = Key::LeftNudge; return true;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: key = Key::RightNudge; return true;
+        case SDL_CONTROLLER_BUTTON_DPAD_UP: key = Key::CenterNudge; return true;
+        case SDL_CONTROLLER_BUTTON_Y: key = Key::Start; return true;
+        case SDL_CONTROLLER_BUTTON_X: key = Key::Coin; return true;
+        default: return false;
+    }
+}
+
+// Plays until the window is closed (false) or another table is asked for (true).
+bool play(SDL_Renderer* renderer, const Table& table, const std::string& name, const Options& options,
+          Settings& settings, Gamepads& pads) {
+    loading(renderer, name, "PREPARING GRAPHICS", 2);
+    View view(renderer, table);
+    if (options.unlit || !settings.lighting) view.toggleLighting();
+    std::unique_ptr<Audio> audio;
+    if (!options.mute && options.screenshot.empty()) audio = std::make_unique<Audio>(table);
+    loading(renderer, name, "STARTING TABLE SCRIPT", 3);
+    if (audio) audio->setVolume(settings.sound / 10.f, settings.music / 10.f);
+    const std::string saveFile = options.saves.empty() ? std::string() : options.saves + name + ".sav";
+    auto game = std::make_unique<Game>(table, options.useScript, saveFile);
+    view.showMatrix(game->romRunning());
+    auto restart = [&] {
+        if (audio) audio->stop();
+        loading(renderer, name, "RESTARTING TABLE", 2);
+        const Uint64 since = SDL_GetTicks64();
+        game.reset();  // it saves as it goes, and the new one reads that
+        game = std::make_unique<Game>(table, options.useScript, saveFile);
+        view.showMatrix(game->romRunning());
+        view.invalidate();
+        // Long enough to be read, on a table that restarts in a blink.
+        const Uint64 shown = SDL_GetTicks64() - since;
+        if (shown < 700) SDL_Delay(Uint32(700 - shown));
+    };
+    const Uint64 frequency = SDL_GetPerformanceFrequency();
+    Uint64 last = SDL_GetPerformanceCounter();
+    double pending = 0;
+    if (options.started) {
+        const auto run = [&](int ms) {
+            for (int i = 0; i < ms; ++i) {
+                game->step();
+                if (game->romRunning()) SDL_Delay(1);  // the machine runs in real time
+            }
+        };
+        run(game->romRunning() ? 6000 : 1000);  // a ROM takes a while to start
+        for (const Key k : {Key::Coin, Key::Start}) {
+            game->key(k, true);
+            run(100);
+            game->key(k, false);
+            run(1500);
+        }
+    }
+    for (int i = 0; i < options.warmup; ++i) {
+        game->step();
+        if (game->romRunning()) SDL_Delay(1);
+    }
+    // A remembered zoom sets the window's width; otherwise the width sets the settings.
+    if (settings.file.empty()) settings.read(renderer, view);
+    else if (settings.level > 1) settings.fit(renderer, view);
+    bool outlines = false;
+    bool enterTaken = false;  // Enter went to Alt+Enter, so its release does too
+    bool zooming[2] = {false, false};  // Down and Up, while used to zoom
+    bool paused = options.paused;
+    int entry = Resume;
+    std::set<Key> held;  // game keys that are down
+    SDL_Window* const window = SDL_RenderGetWindow(renderer);
+    const auto press = [&](Key key, bool down) {
+        game->key(key, down);
+        if (down) held.insert(key);
+        else held.erase(key);
+    };
+    const auto pause = [&](bool on) {
+        paused = on;
+        entry = Resume;
+        if (audio) audio->pause(on);
+        game->pause(on);
+        if (on) {
+            for (const Key k : {Key::LeftFlipper, Key::RightFlipper}) press(k, false);
+        } else {  // releases were not heard while the menu was up
+            for (const Key k : std::set<Key>(held)) press(k, false);
+            settings.save();
+        }
+    };
+    const auto flipFullscreen = [&] {
+        const bool leaving = Settings::full(window);
+        toggleFullscreen(window, settings);
+        if (leaving) settings.fit(renderer, view);
+    };
+    if (paused && audio) audio->pause(true);
+    while (true) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) return false;
+            if (!pads.translate(e)) continue;
+            if (e.type == SDL_CONTROLLERDEVICEREMOVED && !paused) pause(true);
+            if (e.type == SDL_RENDER_TARGETS_RESET) view.invalidate();
+            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) settings.read(renderer, view);
+            if (fullscreenKey(e)) {
+                if (!e.key.repeat) flipFullscreen();
+                enterTaken = true;
+                continue;
+            }
+            if (e.type == SDL_KEYUP && enterTaken &&
+                (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER)) {
+                enterTaken = false;
+                continue;
+            }
+            if (paused) {
+                const Nav nav = navigation(e);
+                const int step = nav == Nav::Left ? -1 : nav == Nav::Right || nav == Nav::Accept ? 1 : 0;
+                if (nav == Nav::Back || nav == Nav::Start) pause(false);
+                else if (nav == Nav::Up) entry = (entry + Entries - 1) % Entries;
+                else if (nav == Nav::Down) entry = (entry + 1) % Entries;
+                else if (entry == Resume && nav == Nav::Accept) pause(false);
+                else if (entry == Restart && nav == Nav::Accept) restart(), held.clear(), pause(false);
+                else if (entry == ZoomEntry && step) {
+                    // Accept goes round: further in, then from the closest back to none.
+                    const float before = settings.level;
+                    settings.change(renderer, view, step > 0 ? 1.15f : 1 / 1.15f);
+                    if (nav == Nav::Accept && settings.level <= before) settings.change(renderer, view, 0);
+                } else if (entry == FullScreen && step) flipFullscreen();
+                else if ((entry == Sound || entry == Music) && step) {
+                    int& level = entry == Sound ? settings.sound : settings.music;
+                    level = nav == Nav::Accept ? (level + 1) % 11 : std::clamp(level + step, 0, 10);
+                    if (audio) audio->setVolume(settings.sound / 10.f, settings.music / 10.f);
+                } else if (entry == Lighting && step) {
+                    settings.lighting = !settings.lighting;
+                    view.toggleLighting();
+                } else if (entry == Tables && nav == Nav::Accept) {
+                    settings.save();
+                    return true;
+                }
+                continue;
+            }
+            // Holding V, or Select on a gamepad, turns Up and Down into zoom in
+            // and out. The game hears neither their press nor their release, or
+            // the plunger would fire.
+            const bool pad = e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP;
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP || pad) {
+                const bool up = pad ? e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP : e.key.keysym.sym == SDLK_UP;
+                const bool arrow = up || (pad ? e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN
+                                              : e.key.keysym.sym == SDLK_DOWN);
+                const bool down = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
+                const bool holding =
+                    pad ? SDL_GameControllerGetButton(SDL_GameControllerFromInstanceID(e.cbutton.which),
+                                                      SDL_CONTROLLER_BUTTON_BACK) != 0
+                        : SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_V] != 0;
+                if (arrow && down && holding) {
+                    zooming[up] = true;
+                    settings.change(renderer, view, up ? 1.15f : 1 / 1.15f);
+                    continue;
+                }
+                if (arrow && !down && zooming[up]) {
+                    zooming[up] = false;
+                    continue;
+                }
+            }
+            if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE && !e.key.repeat) pause(true);
+            else if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_START) pause(true);
+            if (paused || (e.type == SDL_KEYDOWN && e.key.repeat)) continue;
+            if (e.type == SDL_KEYDOWN) {
+                if (e.key.keysym.sym == SDLK_o) outlines = !outlines;
+                else if (e.key.keysym.sym == SDLK_l) settings.lighting = !settings.lighting, view.toggleLighting();
+                else if (e.key.keysym.sym == SDLK_r) restart(), held.clear();
+            }
+            Key key;
+            if (!gameKey(e, key)) continue;
+            const bool down = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
+            if (down && game->over() && (key == Key::Start || key == Key::Plunger)) restart(), held.clear();  // play again
+            else if (down || held.count(key)) press(key, down);
+        }
+
+        // Fixed 1 ms steps; after a stall, drop time instead of fast-forwarding.
+        const Uint64 now = SDL_GetPerformanceCounter();
+        pending = std::min(pending + double(now - last) / double(frequency), 0.05);
+        last = now;
+        if (paused) pending = 0;
+        for (; pending >= Physics::kStep; pending -= Physics::kStep) game->step();
+        const auto sounds = game->takeSounds();
+        if (audio) {
+            audio->play(sounds);
+            if (audio->musicEnded()) game->musicEnded();
+        }
+        view.setZoom(settings.level);
+        view.draw(*game, outlines);
+        if (paused)
+            drawMenu(renderer, "PAUSED", pauseEntries(settings, Settings::full(window)), entry,
+                     "UP/DOWN  LEFT/RIGHT  ENTER  ESC", true);
+        if (!options.screenshot.empty()) {
+            saveScreenshot(renderer, options.screenshot);
+            return false;
+        }
+        SDL_RenderPresent(renderer);
+    }
+}
+
+std::vector<fs::path> findTables(const fs::path& folder) {
+    std::vector<fs::path> found;
+    std::error_code error;
+    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        std::string extension = it->path().extension().string();
+        for (char& c : extension) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (extension == ".vpx" && it->is_regular_file(error)) found.push_back(it->path());
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+// The table chooser. Returns the chosen index, or -1 to quit.
+int choose(SDL_Renderer* renderer, const std::vector<fs::path>& tables, int selected, const std::string& message,
+           const Options& options, Settings& settings, Gamepads& pads) {
+    std::vector<std::string> entries;
+    for (const fs::path& table : tables) entries.push_back(table.stem().string());
+    entries.push_back("QUIT GAME");
+    const int count = int(entries.size()), quit = count - 1;
+    selected = std::clamp(selected, 0, quit);
+    while (true) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) return -1;
+            if (!pads.translate(e)) continue;
+            if (fullscreenKey(e)) {
+                if (!e.key.repeat) toggleFullscreen(SDL_RenderGetWindow(renderer), settings);
+                continue;
+            }
+            switch (navigation(e)) {
+                case Nav::Back:  // a stray button must not close the game
+                    if (e.type == SDL_KEYDOWN) return -1;
+                    break;
+                case Nav::Up: selected = (selected + count - 1) % count; break;
+                case Nav::Down: selected = (selected + 1) % count; break;
+                case Nav::Accept:
+                case Nav::Start: return selected == quit ? -1 : selected;
+                default: break;
+            }
+        }
+        drawMenu(renderer, "VXPINBALL", entries, selected,
+                 !message.empty() ? message : tables.empty() ? "NO .VPX FILES FOUND" : "UP/DOWN  ENTER  ESC", false);
+        if (!options.screenshot.empty()) {
+            saveScreenshot(renderer, options.screenshot);
+            return -1;
+        }
+        SDL_RenderPresent(renderer);
+    }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string path;
+    Options options;
+    bool fullscreen = false, info = false;
+    int width = 450, height = 1000;
+    bool sized = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--fullscreen")) fullscreen = true;
+        else if (!std::strcmp(argv[i], "--info")) info = true;
+        else if (!std::strcmp(argv[i], "--noscript")) options.useScript = false;
+        else if (!std::strcmp(argv[i], "--mute")) options.mute = true;
+        else if (!std::strcmp(argv[i], "--unlit")) options.unlit = true;
+        else if (!std::strcmp(argv[i], "--started")) options.started = true;  // for screenshots of a game
+        else if (!std::strcmp(argv[i], "--paused")) options.paused = true;    // likewise
+        else if (!std::strcmp(argv[i], "--screenshot") && i + 1 < argc) options.screenshot = argv[++i];
+        else if (!std::strcmp(argv[i], "--size") && i + 1 < argc) sized = std::sscanf(argv[++i], "%dx%d", &width, &height) == 2;
+        else if (!std::strcmp(argv[i], "--after") && i + 1 < argc) options.warmup = std::atoi(argv[++i]);
+        else if (argv[i][0] == '-') {
+            std::fprintf(stderr, "usage: %s [--fullscreen] [--info] [--noscript] [--mute] [--unlit] [--started] [--paused] [--screenshot out.bmp] [--after ms] [--size WxH] [table.vpx | folder]\n", argv[0]);
+            return 2;
+        } else path = argv[i];
+    }
+
+    std::error_code error;
+    const bool menu = path.empty() || fs::is_directory(path, error);
+    std::vector<fs::path> tables;
+    if (menu) tables = findTables(path.empty() ? "tables" : path);
+    else tables = {path};
+
+    auto load = [](const fs::path& file, Table& table) -> std::string {
+        try {
+            table = loadTable(file.string());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "error: %s\n", e.what());
+            return e.what();
+        }
+        std::printf("%s: %.0fx%.0f, %zu items, script %zu bytes, playfield '%s' %zu bytes\n",
+                    file.filename().c_str(), table.right - table.left, table.bottom - table.top, table.items.size(),
+                    table.script.size(), table.playfieldImage.c_str(), table.playfield.size());
+        std::fflush(stdout);
+        return {};
+    };
+    Table single;
+    if (!menu && info) return load(path, single).empty() ? 0 : 1;
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+        std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    SDL_Window* window = SDL_CreateWindow("VXPinball", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width,
+                                          height, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE);
+    SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC) : nullptr;
+    if (!renderer) {
+        std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    int status = 0;
+    Settings settings;
+    Gamepads pads;
+    // A size given on the command line, or a screenshot, decides the zoom itself.
+    if (!sized && options.screenshot.empty()) settings.load();
+    if (options.screenshot.empty()) {
+        if (char* folder = SDL_GetPrefPath("VXPinball", "VXPinball")) {
+            const fs::path saves = fs::path(folder) / "saves";
+            SDL_free(folder);
+            if (fs::create_directories(saves, error) || fs::is_directory(saves, error))
+                options.saves = saves.string() + "/";
+        }
+    }
+    // ROM files are the player's to supply, in a roms folder. What the machines
+    // remember goes with the other saves.
+    {
+        fs::path state = options.saves.empty() ? fs::temp_directory_path(error) / "vxpinball-pinmame"
+                                               : fs::path(options.saves) / "pinmame";
+        fs::create_directories(state, error);
+        fs::path roms = "roms";
+        if (char* base = SDL_GetBasePath()) {
+            for (const fs::path& next : {fs::path(base) / "roms", fs::path(base) / ".." / "roms"})
+                if (!fs::is_directory(roms, error)) roms = next;
+            SDL_free(base);
+        }
+        if (fs::is_directory(roms, error)) rom::configure(fs::absolute(roms, error).string(), state.string());
+    }
+    int selected = 0;
+    for (size_t i = 0; i < tables.size(); ++i)
+        if (tables[i].filename() == settings.table) selected = int(i);
+    if (settings.fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    settings.fullscreen = settings.fullscreen || fullscreen;
+    std::string message;
+    bool again = true;
+    if (!menu) {  // straight into the table; its folder is the menu after it
+        const std::string name = fs::path(path).stem().string();
+        loading(renderer, name, "READING TABLE", 1);
+        if (load(path, single).empty()) {
+            again = play(renderer, single, name, options, settings, pads);
+            const fs::path folder = fs::path(path).parent_path();
+            tables = findTables(folder.empty() ? "." : folder);
+            for (size_t i = 0; i < tables.size(); ++i)
+                if (tables[i].filename() == fs::path(path).filename()) selected = int(i);
+        } else {
+            again = false;
+            status = 1;
+        }
+    }
+    while (again) {
+        const int chosen = choose(renderer, tables, selected, message, options, settings, pads);
+        if (chosen < 0) break;
+        selected = chosen;
+        settings.table = tables[size_t(chosen)].filename().string();
+        settings.save();
+        Table table;
+        const std::string name = tables[size_t(chosen)].stem().string();
+        loading(renderer, name, "READING TABLE", 1);
+        message = load(tables[size_t(chosen)], table);
+        if (message.empty()) again = play(renderer, table, name, options, settings, pads);
+    }
+    settings.save();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return status;
+}

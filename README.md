@@ -1,0 +1,96 @@
+# VXPinball
+
+A 2D pinball player for Visual Pinball `.vpx` tables.
+Target: Recalbox on a Raspberry Pi 3B+. Licence: GPL-2.0-or-later (`LICENSE`),
+with an exception that allows linking with PinMAME (`LICENSE.exception`).
+
+No code is copied from Visual Pinball (GPLv3+). This is an independent project,
+not affiliated with or endorsed by the Visual Pinball team. Tables and ROMs are
+not included.
+
+## Build and run
+
+    sudo apt install cmake g++ pkg-config libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev zlib1g-dev bison git
+    cmake -B build && cmake --build build -j
+    ./build/vxpinball                      # menu of the tables in tables/
+    ./build/vxpinball tables/example.vpx   # or one table, or another folder
+
+Many tables need Visual Pinball's helper scripts (`core.vbs` and friends). They
+are not part of VXPinball; fetch them once with `tools/get-scripts.sh`. They are
+looked for beside the table and in `scripts/`. For safety, table scripts cannot
+open files or run programs; what they save is kept by VXPinball (see below).
+
+The first build downloads libwinevbs, the VBScript engine, and PinMAME, which
+takes a while (`-DVXPINBALL_PINMAME=OFF` leaves PinMAME out). `--noscript` ignores
+the table script.
+
+## Tables with a ROM
+
+Some tables run the program of the real machine under PinMAME. Put its ROM set,
+zipped and named as PinMAME names it (`ij_l7.zip`, `galaxy.zip`), in `roms/`.
+ROMs are copyrighted and not part of VXPinball. A set may need files of its parent
+set too, in a zip of its own. Without the ROM the table is still playable, with
+simple rules of our own.
+
+These behave like the machine: insert coins (`5`) and press start (`1`) once it
+has finished its self-test, some ten seconds after the table opens. The first time
+a machine is run it takes a few seconds longer to set up its memory. Its settings
+and high scores are kept in `saves/pinmame/` (see below).
+
+PinMAME has its own licence; parts of it do not allow selling.
+
+Music a table plays with `PlayMusic` is read from a `music` folder beside the table.
+
+Hold `V` and press `Up`/`Down` to zoom in and out, or resize or maximise the
+window. Zoomed in, the view follows the ball. The zoom is remembered, and
+`Alt+Enter` switches to full screen and back.
+
+Keys: left/right `Shift` flippers, hold `Enter`/`Space`/`Down` and release to plunge,
+`Z` `/` `Up` nudge, `5` coin, `1` start, `R` restarts the table, `O` collision
+outlines, `L` lighting on and off. `Esc` pauses, with a menu for restarting,
+zoom, full screen, volume, lighting and choosing another table. The table list
+has an entry to quit.
+
+On a gamepad: shoulders are the flippers, `A` or d-pad down the plunger, d-pad
+left, right and up nudge, `X` coin, `Y` start, `Start` the menu, and `Select`
+with d-pad up or down zooms. Triggers work as flippers too, and the left stick
+as the d-pad. A joystick SDL does not know gets buttons 1 to 8 as `A`, `B`,
+`X`, `Y`, shoulders, `Select` and `Start`; `SDL_GAMECONTROLLERCONFIG` changes
+that.
+
+Settings are remembered in SDL's preference folder
+(`~/.local/share/VXPinball/VXPinball/` on Linux), and in `saves/` there, one
+file a table, what the table saves: its high scores and options. Tables without
+a game of their own keep their five best scores. `--mute` turns sound off. Tests: `ctest --test-dir build`.
+
+A table whose script has its own game (it handles the coin or start key) runs it,
+and the bar at the top shows what it writes to its text boxes and score reels.
+Any other table gets three balls and points for what the ball hits.
+
+## Status
+
+- [x] Load a table, draw playfield and object outlines
+- [x] Ball, flippers, plunger, collisions 
+- [x] Table scripts: events, timers, lights, kickers, drop targets, multiball
+- [x] Score display and game flow
+- [x] Sound: the table's own effects with their pitch changes, and music files.
+      ROM tables without their ROM play only the sounds of their parts.
+- [x] Visual Pinball helper scripts (core.vbs)
+- [x] PinMAME: ROM tables, with their display and sound
+- [x] Ramps and collidable 3D models
+- [x] First graphics pass: table images, material colours, 3D models seen from above
+- [x] Slightly tilted view: raised parts stand up and show their sides
+- [x] Loading screen; pre-rendered ("baked") tables and GLF-framework scripts
+- [x] Table menu, lamp lighting, script-controlled visibility and pictures
+- [x] Blinking lamps; gates and spinners that swing; 3D parts the script moves.
+      A table that animates without pause is redrawn less often.
+- [x] Each table's flipper, bumper and plunger strength (in moderation)
+- [x] Flashers (their light only), fading of lit 3D parts, model animations
+- [x] Scripts can open gates, disable slingshots and throw the ball upwards
+- [x] Underground runs: balls fall through holes, queue below the playfield, and
+      are popped back up onto ramps
+- [x] Moulded 3D ramps: the ball rolls on their floors, and cannot get under
+      where they run low
+- [x] Side spin from walls and flippers, and a ball seen to roll
+- [ ] Rolling friction, and the finer flipper settings scripts tune
+- [ ] Recalbox / Pi 3 (32-bit ARM) build
