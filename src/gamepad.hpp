@@ -27,8 +27,8 @@ public:
         const SDL_ControllerAxisEvent axis = e.caxis;
         const int value = axis.value;
         switch (axis.axis) {
-            case SDL_CONTROLLER_AXIS_TRIGGERLEFT: return push(e, axis.which, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, value);
-            case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: return push(e, axis.which, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, value);
+            case SDL_CONTROLLER_AXIS_TRIGGERLEFT: return push(e, axis.which, SDL_CONTROLLER_BUTTON_LEFTSTICK, value);
+            case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: return push(e, axis.which, SDL_CONTROLLER_BUTTON_RIGHTSTICK, value);
             case SDL_CONTROLLER_AXIS_LEFTX:
                 return push(e, axis.which, SDL_CONTROLLER_BUTTON_DPAD_LEFT, -value) ||
                        push(e, axis.which, SDL_CONTROLLER_BUTTON_DPAD_RIGHT, value);

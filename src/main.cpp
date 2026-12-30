@@ -30,6 +30,7 @@ struct Options {
     int warmup = 0;  // milliseconds to simulate before the first frame
     bool paused = false;  // with the menu up
     bool beside = false;  // display beside the table
+    bool tableOptions = false;  // with the table's options open
     int turn = -1;        // for tate mode; below 0: as remembered
     std::string saves;    // folder for what tables remember; empty keeps nothing
 };
@@ -248,7 +249,11 @@ void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vecto
     const float row = 14 * dot;
     const size_t columns = std::max<size_t>(1, size_t((float(w) - 8 * dot) / (6 * dot)));
     const auto line = [&](const std::string& text, float y) {
-        const std::string shown = text.substr(0, columns);
+        std::string shown = text.substr(0, columns);
+        // Of a setting too long for the line, the name gives way to the value.
+        const size_t value = text.rfind(": ");
+        if (text.size() > columns && value != std::string::npos && text.size() - value < columns)
+            shown = text.substr(0, columns - (text.size() - value)) + text.substr(value);
         drawText(renderer, shown, (float(w) - 6 * dot * float(shown.size())) / 2, y, dot);
     };
     SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
@@ -273,9 +278,9 @@ void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vecto
 }
 
 // The pause menu's entries, in order.
-enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, BackglassEntry, DisplayEntry, Tate, Tables, Entries };
+enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, BackglassEntry, DisplayEntry, Tate, OptionsEntry, Tables, Quit, Entries };
 
-std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen, bool hasBackglass) {
+std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen, bool hasBackglass, size_t tableOptions) {
     const std::string zoom = s.level > 1 ? std::to_string(int(std::lround(s.level * 100))) + "%" : "OFF";
     return {"RESUME",
             "RESTART TABLE",
@@ -287,7 +292,9 @@ std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen, bool h
             std::string("BACKGLASS: ") + (!hasBackglass ? "NONE" : s.backglass ? "ON" : "OFF"),
             std::string("DISPLAY: ") + (s.beside ? "AT SIDE" : "ON TOP"),
             std::string("TATE: ") + (s.turn == 90 ? "RIGHT" : s.turn == 270 ? "LEFT" : "OFF"),
-            "CHOOSE ANOTHER TABLE"};
+            tableOptions ? "TABLE OPTIONS" : "TABLE OPTIONS: NONE",
+            "CHOOSE ANOTHER TABLE",
+            "QUIT GAME"};
 }
 
 // The game key a keyboard key or gamepad button stands for, if any.
@@ -299,6 +306,13 @@ bool gameKey(const SDL_Event& e, Key& key) {
             case SDLK_RETURN:
             case SDLK_SPACE:
             case SDLK_DOWN: key = Key::Plunger; return true;
+            case SDLK_7: key = Key::ServiceCancel; return true;
+            case SDLK_8: key = Key::ServiceDown; return true;
+            case SDLK_9: key = Key::ServiceUp; return true;
+            case SDLK_0: key = Key::ServiceEnter; return true;
+            case SDLK_END: key = Key::CoinDoor; return true;
+            case SDLK_LCTRL: key = Key::LeftMagna; return true;
+            case SDLK_RCTRL: key = Key::RightMagna; return true;
             case SDLK_z: key = Key::LeftNudge; return true;
             case SDLK_SLASH: key = Key::RightNudge; return true;
             case SDLK_UP: key = Key::CenterNudge; return true;
@@ -313,6 +327,8 @@ bool gameKey(const SDL_Event& e, Key& key) {
     switch (e.cbutton.button) {
         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: key = Key::LeftFlipper; return true;
         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: key = Key::RightFlipper; return true;
+        case SDL_CONTROLLER_BUTTON_LEFTSTICK: key = Key::LeftMagna; return true;  // the triggers too
+        case SDL_CONTROLLER_BUTTON_RIGHTSTICK: key = Key::RightMagna; return true;
         case SDL_CONTROLLER_BUTTON_A:
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN: key = Key::Plunger; return true;
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: key = Key::LeftNudge; return true;
@@ -388,6 +404,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
     bool zooming[2] = {false, false};  // Down and Up, while used to zoom
     bool paused = options.paused;
     int entry = Resume;
+    int optionRow = options.tableOptions ? 0 : -1;  // in the table's options, when open
     std::set<Key> held;  // game keys that are down
     SDL_Window* const window = SDL_RenderGetWindow(renderer);
     const auto press = [&](Key key, bool down) {
@@ -398,6 +415,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
     const auto pause = [&](bool on) {
         paused = on;
         entry = Resume;
+        optionRow = -1;
         if (audio) audio->pause(on);
         game->pause(on);
         if (on) {
@@ -440,7 +458,14 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
             if (paused) {
                 const Nav nav = navigation(e);
                 const int step = nav == Nav::Left ? -1 : nav == Nav::Right || nav == Nav::Accept ? 1 : 0;
-                if (nav == Nav::Back || nav == Nav::Start) pause(false);
+                if (optionRow >= 0) {
+                    const int rows = int(game->options().size()) + 1;  // and BACK
+                    if (nav == Nav::Start) pause(false);
+                    else if (nav == Nav::Back || (nav == Nav::Accept && optionRow == rows - 1)) optionRow = -1;
+                    else if (nav == Nav::Up) optionRow = (optionRow + rows - 1) % rows;
+                    else if (nav == Nav::Down) optionRow = (optionRow + 1) % rows;
+                    else if (step) game->changeOption(size_t(optionRow), step);
+                } else if (nav == Nav::Back || nav == Nav::Start) pause(false);
                 else if (nav == Nav::Up) entry = (entry + Entries - 1) % Entries;
                 else if (nav == Nav::Down) entry = (entry + 1) % Entries;
                 else if (entry == Resume && nav == Nav::Accept) pause(false);
@@ -470,6 +495,11 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
                     const int now = settings.turn == 90 ? 1 : settings.turn == 270 ? 2 : 0;
                     settings.turn = screen::turned = kTurns[(now + step + 3) % 3];
                     settings.fit(renderer, view);
+                } else if (entry == OptionsEntry && nav == Nav::Accept) {
+                    if (!game->options().empty()) optionRow = 0;
+                } else if (entry == Quit && nav == Nav::Accept) {
+                    settings.save();
+                    return false;
                 } else if (entry == Tables && nav == Nav::Accept) {
                     settings.save();
                     return true;
@@ -529,9 +559,15 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
         view.setZoom(settings.level);
         screen::begin(renderer);
         view.draw(*game, outlines);
-        if (paused)
-            drawMenu(renderer, "PAUSED", pauseEntries(settings, Settings::full(window), hasGlass), entry,
+        if (paused && optionRow < 0)
+            drawMenu(renderer, "PAUSED", pauseEntries(settings, Settings::full(window), hasGlass, game->options().size()), entry,
                      "UP/DOWN  LEFT/RIGHT  ENTER  ESC", true);
+        if (paused && optionRow >= 0) {
+            std::vector<std::string> rows;
+            for (const TableOption& o : game->options()) rows.push_back(o.name + ": " + o.shown());
+            rows.push_back("BACK");
+            drawMenu(renderer, "TABLE OPTIONS", rows, optionRow, "LEFT/RIGHT CHANGES  ESC BACK", true);
+        }
         screen::end(renderer);
         if (!options.screenshot.empty()) {
             saveScreenshot(renderer, options.screenshot);
@@ -609,6 +645,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--started")) options.started = true;  // for screenshots of a game
         else if (!std::strcmp(argv[i], "--paused")) options.paused = true;    // likewise
         else if (!std::strcmp(argv[i], "--side")) options.beside = true;      // display beside the table
+        else if (!std::strcmp(argv[i], "--options")) options.paused = options.tableOptions = true;
         else if (!std::strcmp(argv[i], "--rotate") && i + 1 < argc) options.turn = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--screenshot") && i + 1 < argc) options.screenshot = argv[++i];
         else if (!std::strcmp(argv[i], "--size") && i + 1 < argc) sized = std::sscanf(argv[++i], "%dx%d", &width, &height) == 2;

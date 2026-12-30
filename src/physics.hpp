@@ -46,6 +46,7 @@ struct Flipper {
     // The table's settings, which its script may change as it plays.
     float returnStrength = 0.058f, rampUp = 0, mass = 1, strength = 2500;
     float elasticity = 0.8f, falloff = 0.4f, friction = 0.6f;
+    float scatter = 0;  // radians
     float torqueDamping = 0.75f, dampingAngle = 6;
     Vec2 tip() const;
 };
@@ -115,8 +116,13 @@ public:
     // Where the tip is now: it rests at plunger_ and is pulled down from there.
     Vec2 plungerPosition() const { return {plunger_.x, plunger_.y + pull_ * travel_}; }
     // As drawn for a player holding the key on a table that does not pull it.
+    float plungerDrawnPull(float held) const { return std::max(pull_, held); }
     Vec2 plungerDrawn(float held) const { return {plunger_.x, plunger_.y + std::max(pull_, held) * travel_}; }
     float plungerWidth() const { return plungerWidth_; }
+    float momentum() const { return momentum_; }
+    void setMomentum(float value) { momentum_ = value; }
+    float pullSpeed() const { return pullSpeed_; }
+    void setPullSpeed(float value) { pullSpeed_ = value; }
     int drains() const { return drains_; }
     int created() const { return nextId_ - 1; }  // balls ever put into play
     void clearBalls() { balls_.clear(); }
@@ -133,6 +139,7 @@ private:
         float zLow = 0, zHigh = 50;  // heights it occupies
         Vec2 face{};                 // if set, only solid from the side it points to
         float falloff = 0, friction = 0.3f;  // see Surface
+        float scatter = 0;                   // radians, the most a knock strays
     };
     // A place or line that reports the ball without deflecting it.
     struct Zone {
@@ -201,7 +208,7 @@ private:
     void collide(Ball& ball, const Flipper& f);
     // Returns the impact speed, and sets kicked if the collider fired.
     float bounce(Ball& ball, Vec2 normal, float depth, Vec2 surface, float restitution, float kick,
-                 float threshold, bool* kicked = nullptr, float falloff = 0, float friction = 0.3f);
+                 float threshold, bool* kicked = nullptr, float falloff = 0, float friction = 0.3f, float scatter = 0);
     void emit(Event::Type type, int item, int ball);
 
     const Table& table_;
@@ -217,6 +224,8 @@ private:
     std::map<int, Swing> swings_;  // by item
     std::vector<float> mass_;      // flippers', by item
     float fireSpeed_ = 100, momentum_ = 100;
+    float tablePull_ = 0.25f, pullSpeed_ = 0.25f;  // as the table has it, and as the script sets it
+    float difficulty_ = 0.2f;
     std::vector<Flipper> flippers_;
     std::vector<Ball> balls_;
     std::vector<bool> dropped_, disabled_, off_;

@@ -163,6 +163,48 @@ words.Add "a", 1
     CHECK(helpers.evaluate("shell") == 0);
     CHECK(helpers.evaluate("words.Count") == 1);
 
+    {  // the displays a script draws on: animations, and UltraDMD's scenes
+        Table d;
+        d.right = 1000;
+        d.bottom = 2000;
+        d.script = R"vbs(
+Dim flex, word, fx, seq, ultra
+Sub Table1_Init
+  Set flex = CreateObject("FlexDMD.FlexDMD")
+  flex.Run = True
+  Set word = flex.NewGroup("word")
+  flex.Stage.AddActor word
+  Set fx = word.ActionFactory
+  Set seq = fx.Sequence()
+  seq.Add fx.Wait(0.1)
+  seq.Add fx.MoveTo(20, 8, 0.1)
+  seq.Add fx.Show(False)
+  word.AddAction seq
+End Sub
+Sub Ultra_Start
+  flex.Run = False
+  Set ultra = CreateObject("UltraDMD.DMDObject")
+  ultra.Init
+  ultra.DisplayScoreboard 1, 1, 500, 0, 0, 0, "BALL 1", ""
+  ultra.DisplayScene00 "", "JACKPOT", 15, 0, "100", 15, 0, 0, 50, 0
+End Sub
+)vbs";
+        Game g(d);
+        const FlexScreen* screen = g.screen();
+        CHECK(screen && screen->stage.children.size() == 1);
+        const FlexActor& word = *screen->stage.children[0];
+        for (int i = 0; i < 50; ++i) g.step();
+        CHECK(word.x == 0 && word.visible);
+        for (int i = 0; i < 300; ++i) g.step();
+        CHECK(word.x == 20 && word.y == 8 && !word.visible);
+        g.evaluate("Ultra_Start()");
+        screen = g.screen();
+        CHECK(screen && screen->stage.children.size() == 2 && screen->stage.children[0]->text == "JACKPOT");
+        for (int i = 0; i < 100; ++i) g.step();
+        CHECK(g.screen()->stage.children.size() == 2 && g.screen()->stage.children[0]->text == "500");
+        CHECK(g.evaluate("ultra.IsRendering()") == 0);
+        CHECK(g.scriptErrors() == 0);
+    }
     {  // tables without a game of their own get three balls and a score
         Table g;
         g.right = 1000;

@@ -157,31 +157,35 @@ void DmdView::actor(const FlexActor& a, float x, float y) {
     for (const FlexActor* child : a.children) actor(*child, x, y);
 }
 
+void drawSegmentDigit(SDL_Renderer* renderer, uint32_t bits, const SDL_FRect& at, float t) {
+    const float x = at.x, y = at.y, w = at.w, h = at.h;
+    const float mx = x + w / 2, my = y + h / 2, r = x + w, b = y + h;
+    // In the order of the bits: a b c d e f g1 dp h j k g2 l m n.
+    const float line[15][4] = {{x, y, r, y},     {r, y, r, my},   {r, my, r, b},   {x, b, r, b},
+                               {x, my, x, b},    {x, y, x, my},   {x, my, mx, my}, {r + t, b, r + t, b},
+                               {x, y, mx, my},   {mx, y, mx, my}, {r, y, mx, my},  {mx, my, r, my},
+                               {mx, my, r, b},   {mx, my, mx, b}, {mx, my, x, b}};
+    for (int bit = 0; bit < 15; ++bit) {
+        if (!(bits & (1u << bit))) continue;
+        const float* l = line[bit];
+        // A thick line, as squares along it.
+        const int steps = std::max(1, int(std::hypot(l[2] - l[0], l[3] - l[1]) / (t / 2)));
+        for (int k = 0; k <= steps; ++k) {
+            const float u = float(k) / float(steps);
+            const SDL_FRect dot{l[0] + (l[2] - l[0]) * u - t / 2, l[1] + (l[3] - l[1]) * u - t / 2, t, t};
+            SDL_RenderFillRectF(renderer, &dot);
+        }
+    }
+}
+
 void DmdView::segments(const FlexScreen& s) {
     constexpr int kAcross = 16;
     const float wide = float(width_) / kAcross, high = float(height_) / 2;
     const float w = wide * 0.72f, h = high * 0.8f, t = std::max(1.f, wide / 9);
     for (size_t i = 0; i < s.segments.size() && i < 2 * kAcross; ++i) {
-        const float x = float(i % kAcross) * wide + (wide - w) / 2;
-        const float y = float(i / kAcross) * high + (high - h) / 2;
-        const float mx = x + w / 2, my = y + h / 2, r = x + w, b = y + h;
-        // In the order of the bits: a b c d e f g1 dp h j k g2 l m n.
-        const float line[15][4] = {{x, y, r, y},     {r, y, r, my},   {r, my, r, b},   {x, b, r, b},
-                                   {x, my, x, b},    {x, y, x, my},   {x, my, mx, my}, {r + t, b, r + t, b},
-                                   {x, y, mx, my},   {mx, y, mx, my}, {r, y, mx, my},  {mx, my, r, my},
-                                   {mx, my, r, b},   {mx, my, mx, b}, {mx, my, x, b}};
-        for (int bit = 0; bit < 15; ++bit) {
-            if (!(s.segments[i] & (1u << bit))) continue;
-            const float* l = line[bit];
-            colour(renderer_, s.color);
-            // A thick line, as squares along it.
-            const int steps = std::max(1, int(std::hypot(l[2] - l[0], l[3] - l[1]) / (t / 2)));
-            for (int k = 0; k <= steps; ++k) {
-                const float u = float(k) / float(steps);
-                const SDL_FRect dot{l[0] + (l[2] - l[0]) * u - t / 2, l[1] + (l[3] - l[1]) * u - t / 2, t, t};
-                SDL_RenderFillRectF(renderer_, &dot);
-            }
-        }
+        colour(renderer_, s.color);
+        drawSegmentDigit(renderer_, s.segments[i],
+                         {float(i % kAcross) * wide + (wide - w) / 2, float(i / kAcross) * high + (high - h) / 2, w, h}, t);
     }
 }
 

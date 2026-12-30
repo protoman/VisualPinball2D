@@ -80,6 +80,7 @@ Physics::Physics(const Table& t, bool scripted)
       open_(t.items.size(), false), kickOff_(t.items.size(), false),
       heights_(t.items.size(), 0.f) {
     gravity_ = kRampGravity * std::sin(t.slope * kDegrees);
+    difficulty_ = t.difficulty;
     for (size_t i = 0; i < t.items.size(); ++i) {
         dropped_[i] = t.items[i].startsDropped;
         if (t.items[i].type == ItemType::Kicker) disabled_[i] = !t.items[i].enabled;
@@ -188,6 +189,7 @@ Physics::Physics(const Table& t, bool scripted)
                 f.elasticity = rubber.elasticity;
                 f.falloff = rubber.falloff;
                 f.friction = rubber.friction;
+                f.scatter = it.scatter * t.difficulty * kDegrees;
                 f.upSpeed = kFlipperUp * flipperFactor(it.strength, mass);
                 f.downSpeed = kFlipperDown * std::clamp(std::sqrt(std::max(it.returnStrength, 0.f) / kUsualReturn), 0.7f, 1.3f);
                 if (f.length > 0) flippers_.push_back(f);
@@ -202,6 +204,7 @@ Physics::Physics(const Table& t, bool scripted)
                 travel_ = it.stroke * it.parkPosition;
                 fireSpeed_ = it.fireSpeed;
                 momentum_ = it.momentum;
+                tablePull_ = pullSpeed_ = it.pullSpeed;
                 plunger_ = {it.center.x, it.center.y - it.stroke + travel_};
                 plungerWidth_ = it.width > 0 ? it.width : 25;
                 break;
@@ -784,6 +787,7 @@ void Physics::tuneFlipper(int item, const std::string& name, float value) {
         else if (name == "mass") f.mass = value;
         else if (name == "return") f.returnStrength = value;
         else if (name == "rampup") f.rampUp = value;
+        else if (name == "endangle") f.up = value;
         else if (name == "elasticity") f.elasticity = value;
         else if (name == "elasticityfalloff") f.falloff = value;
         else if (name == "friction") f.friction = value;
@@ -807,7 +811,9 @@ void Physics::applySurfaces() {
     for (Collider& c : colliders_) {
         if (c.item < 0) continue;
         const Item& it = table_.items[size_t(c.item)];
-        if (it.type == ItemType::Bumper || it.type == ItemType::Gate) continue;
+        if (it.type == ItemType::Gate) continue;
+        c.scatter = it.scatter * difficulty_ * kDegrees;
+        if (it.type == ItemType::Bumper) continue;
         const Surface s = surfaceOf(it);
         // A surface both springy and grippy is rubber, whatever it is built as.
         if (it.type == ItemType::Rubber || (s.elasticity > 0.6f && s.friction >= 0.5f))
@@ -943,7 +949,11 @@ void Physics::emit(Event::Type type, int item, int ball) {
 
 void Physics::step() {
     ++steps_;
-    if (plungerHeld_) pull_ = std::min(1.f, pull_ + kStep / kPullTime);
+    if (plungerHeld_) {
+        // A script that changes the speed changes the time in proportion.
+        const float slower = tablePull_ > 0 && pullSpeed_ > 0 ? tablePull_ / pullSpeed_ : 1;
+        pull_ = std::min(1.f, pull_ + kStep / std::clamp(kPullTime * slower, 0.3f, 6.f));
+    }
 
     for (Flipper& f : flippers_) {
         const float target = f.engaged ? f.up : f.rest;
@@ -1135,7 +1145,7 @@ void Physics::collide(Ball& ball, const Collider& c) {
     bool kicked = false;
     const float impact = bounce(ball, away * (1 / distance), reach - distance, {0, 0}, c.restitution,
                                 c.item >= 0 && kickOff_[size_t(c.item)] ? 0.f : c.kick, c.threshold, &kicked,
-                                c.falloff, c.friction);
+                                c.falloff, c.friction, c.scatter);
     if (c.item < 0) return;
     const Item& it = table_.items[size_t(c.item)];
     if (it.type == ItemType::Bumper) {
@@ -1168,12 +1178,12 @@ void Physics::collide(Ball& ball, const Flipper& f) {
     if (f.engaged && f.speed == 0 && std::fabs(f.angle - f.up) <= f.dampingAngle)
         spring *= 0.6f + 0.4f * std::clamp(f.torqueDamping, 0.f, 1.f);
     bounce(ball, away * (1 / distance), reach - distance, {-arm.y * omega, arm.x * omega}, spring, 0, 0, nullptr,
-           std::max(f.falloff, 0.f), f.friction);
+           std::max(f.falloff, 0.f), f.friction, f.scatter);
 }
 
 float Physics::bounce(Ball& ball, Vec2 n, float depth, Vec2 surface, float restitution, float kick,
                       float threshold, bool* kicked,
-                      float falloff, float friction) {
+                      float falloff, float friction, float scatter) {
     ball.pos = ball.pos + n * depth;
     const float approach = dot(ball.vel - surface, n);
     if (approach >= 0) return 0;
@@ -1190,6 +1200,16 @@ float Physics::bounce(Ball& ball, Vec2 n, float depth, Vec2 surface, float resti
     const float change = std::clamp(-slip * 2 / 7, -most, most);
     ball.vel = ball.vel + along * change;
     ball.spin -= change * 5 / 2;
+    // Real parts are not true: a knock leaves a little off the mirror angle. The
+    // same play gives the same strays, so a fault can be found again.
+    // Not for one the ball search is working loose: its knocks are aimed.
+    if (scatter > 0 && approach < -kKnock && ball.searches == 0) {
+        const uint32_t mixed = (uint32_t(steps_) ^ (uint32_t(ball.id) << 20)) * 2246822519u;
+        const float turn = scatter * (float(mixed >> 16) / 32767.5f - 1);
+        const Vec2 v{ball.vel.x * std::cos(turn) - ball.vel.y * std::sin(turn),
+                     ball.vel.x * std::sin(turn) + ball.vel.y * std::cos(turn)};
+        if (dot(v, n) > 0) ball.vel = v;  // never back into what it struck
+    }
     if (kick > 0 && -approach > threshold) {
         const float outward = dot(ball.vel, n);
         if (outward < kick) ball.vel = ball.vel + n * (kick - outward);

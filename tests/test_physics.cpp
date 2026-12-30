@@ -444,6 +444,19 @@ int main() {
         CHECK(std::fabs(gradual.flippers()[0].angle - 70) < 0.5f);
     }
 
+    {  // a script may move the end of a flipper's stroke as it plays
+        Table t = emptyTable();
+        t.items = {flipper()};
+        Physics p(t);
+        p.tuneFlipper(0, "endangle", 85);
+        p.setFlippers(true, true);
+        run(p, 0.2f);
+        CHECK(std::fabs(p.flippers()[0].angle - 85) < 0.5f);
+        p.tuneFlipper(0, "endangle", 70);  // and while it is held up
+        run(p, 0.2f);
+        CHECK(std::fabs(p.flippers()[0].angle - 70) < 0.5f);
+    }
+
     {  // a pulsed coil of a machine's own board stays on between the pulses
         rom::Steadier s;
         CHECK((s.filter({{51, 1}}, 0) == rom::Changes{{51, 1}}));

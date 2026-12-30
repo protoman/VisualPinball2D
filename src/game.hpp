@@ -13,7 +13,18 @@
 #include "physics.hpp"
 #include "table.hpp"
 
-enum class Key { LeftFlipper, RightFlipper, Plunger, LeftNudge, RightNudge, CenterNudge, Start, Coin };
+enum class Key { LeftFlipper, RightFlipper, Plunger, LeftNudge, RightNudge, CenterNudge, Start, Coin, LeftMagna, RightMagna,
+                 // The buttons inside a machine's coin door, and the door itself.
+                 ServiceCancel, ServiceDown, ServiceUp, ServiceEnter, CoinDoor };
+
+// A setting a table offers its player.
+struct TableOption {
+    std::string name;
+    float min = 0, max = 1, step = 1, value = 0;
+    int unit = 0;                       // 1: a share, shown as a percentage
+    std::vector<std::string> literals;  // names of the values, from min up
+    std::string shown() const;
+};
 
 // A request from the table script to play or stop one of the table's sounds.
 struct SoundRequest {
@@ -32,10 +43,20 @@ struct SoundRequest {
 struct BackglassState {
     std::map<int, int> data;     // lamps and the like
     std::map<int, long> scores;  // by player, from 1
+    std::map<int, uint32_t> leds;  // lit segments of each digit, numbered from 1
+    std::map<std::string, unsigned> animations;  // those started, and how often
 };
 
-struct Look { float opacity = -1, glow = 0; };  // opacity below 0: as the table has it
-struct Flash { float strength = 0; uint32_t color = 0; };
+struct Look {
+    float opacity = -1, glow = 0;  // opacity below 0: as the table has it
+    uint32_t color = 0xffffff;     // a model's tint, 0x00BBGGRR
+};
+struct Flash {
+    float strength = 0;
+    uint32_t color = 0;
+    Vec2 shift{};    // how far the script has moved it
+    float lift = 0;  // and raised it
+};
 
 class Game {
 public:
@@ -50,6 +71,10 @@ public:
 
     std::vector<SoundRequest> takeSounds();
     void musicEnded();  // tells the script its music is over
+    const std::vector<TableOption>& options() const;
+    // One step up or down, going round at the ends; the script is told, and it
+    // is remembered.
+    void changeOption(size_t index, int steps);
     const BackglassState& backglass() const { return backglass_; }
     const FlexScreen* screen() const;  // the script's own display, or null
     bool romRunning() const;  // PinMAME is running the machine's program

@@ -61,17 +61,21 @@ Hold `V` and press `Up`/`Down` to zoom in and out, or resize or maximise the
 window. Zoomed in, the view follows the ball. The zoom is remembered, and
 `Alt+Enter` switches to full screen and back.
 
+A machine's service menu is worked with `7` (cancel), `8` (down), `9` (up) and
+`0` (enter), and `End` opens or shuts the coin door.
+
 Keys: left/right `Shift` flippers, hold `Enter`/`Space`/`Down` and release to plunge,
-`Z` `/` `Up` nudge, `5` coin, `1` start, `R` restarts the table, `O` collision
+`Z` `/` `Up` nudge, left/right `Ctrl` magna-save (some tables fire weapons with
+it), `5` coin, `1` start, `R` restarts the table, `O` collision
 outlines, `L` lighting on and off. `Esc` pauses, with a menu for restarting,
 zoom, full screen, volume, lighting, the backglass, where the display goes, tate
-mode and choosing another table. The table list
+mode, the table's own options, choosing another table and quitting. The table list
 has an entry to quit.
 
 On a gamepad: shoulders are the flippers, `A` or d-pad down the plunger, d-pad
 left, right and up nudge, `X` coin, `Y` start, `Start` the menu, and `Select`
-with d-pad up or down zooms. Triggers work as flippers too, and the left stick
-as the d-pad. A joystick SDL does not know gets buttons 1 to 8 as `A`, `B`,
+with d-pad up or down zooms. Triggers, or pressing the sticks in, are magna-save,
+and the left stick works as the d-pad. A joystick SDL does not know gets buttons 1 to 8 as `A`, `B`,
 `X`, `Y`, shoulders, `Select` and `Start`; `SDL_GAMECONTROLLERCONFIG` changes
 that.
 

@@ -72,6 +72,10 @@ Changes changedStrings();  // general illumination
 // none or it has not changed since frame.
 bool display(std::vector<uint8_t>& dots, int& width, int& height, unsigned& frame);
 
+// The lit segments of every digit, display after display, for a backglass. Bits
+// a to g from the lowest, then the comma and two upright middle bars.
+std::vector<uint16_t> segments();
+
 // Adds the machine's sound to 16-bit stereo at the rate given to start with.
 void mix(int16_t* stereo, int frames, float volume);
 constexpr int kRate = 44100;

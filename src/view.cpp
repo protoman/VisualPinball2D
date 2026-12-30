@@ -296,8 +296,8 @@ void View::follow(const Game& game) {
         const std::string image = game.changed(i) ? game.image(i) : lowered(it.image);
         const int opacity = look.opacity < 0 ? -1 : int(std::lround(look.opacity * 8));
         const int glow = int(std::lround(look.glow * 8));
-        if (visible != d.visible || image != d.image || opacity != d.opacity || glow != d.glow) {
-            d.visible = visible, d.image = image, d.opacity = opacity, d.glow = glow;
+        if (visible != d.visible || image != d.image || opacity != d.opacity || glow != d.glow || look.color != d.color) {
+            d.visible = visible, d.image = image, d.opacity = opacity, d.glow = glow, d.color = look.color;
             stain();
         }
         if (it.type != ItemType::Primitive) continue;
@@ -355,6 +355,10 @@ void View::flash(const Game& game) {
         SDL_BlendMode before = SDL_BLENDMODE_BLEND;
         if (picture) SDL_GetTextureBlendMode(picture, &before), SDL_SetTextureBlendMode(picture, SDL_BLENDMODE_ADD);
         else SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_ADD);
+        lit.box.w = -1;  // measured where it was
+        for (SDL_Vertex& p : lit.vertices) p.position.x += f.shift.x, p.position.y += f.shift.y;
+        lit.height += f.lift;
+        for (float& h : lit.heights) h += f.lift;
         render(lit);
         if (picture) SDL_SetTextureBlendMode(picture, before);
         else SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
@@ -382,6 +386,14 @@ void View::paint(const Game& game, int layer, const SDL_FRect* patch) {
         if (d && d->opacity >= 0) {
             if (draw != &part) part = shape, draw = &part;
             for (SDL_Vertex& p : part.vertices) p.color.a = Uint8(d->opacity * 255 / 8);
+        }
+        if (d && d->color != 0xffffff) {
+            if (draw != &part) part = shape, draw = &part;
+            for (SDL_Vertex& p : part.vertices) {
+                p.color.r = Uint8(p.color.r * (d->color & 255) / 255);
+                p.color.g = Uint8(p.color.g * ((d->color >> 8) & 255) / 255);
+                p.color.b = Uint8(p.color.b * ((d->color >> 16) & 255) / 255);
+            }
         }
         render(*draw, false, 0, {}, swapped ? &d->image : nullptr);
         if (d && d->glow > 0) {  // lit from within: add its own picture again

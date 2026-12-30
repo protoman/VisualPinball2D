@@ -67,6 +67,8 @@ struct Item {
     float strength = 2500;                 // flipper
     float force = 0;                       // flipper: its mass; bumper: how hard it kicks
     float fireSpeed = 100, momentum = 100; // plunger
+    float pullSpeed = 0.25f;               // plunger: how fast it is drawn back
+    float scatter = 0;                     // degrees a hard bounce off it may stray either way
     int blinkInterval = 125;               // lights, ms
     float stroke = 80, parkPosition = 1.f / 6;  // plunger
     bool hasHitEvent = false, droppable = false;
@@ -78,6 +80,7 @@ struct Item {
     uint32_t color = 0x0000c0ff;           // 0x00BBGGRR
     uint32_t color2 = 0x0000c0ff;          // lights: colour at full strength
     float intensity = 1;                   // lights
+    float fadeUp = 0, fadeDown = 0;        // lights: intensity gained or lost each ms; 0: at once
     std::string blinkPattern = "10";       // lights; some scripts keep tags here
     bool bulb = false;                     // lights: a lamp with a halo, not just an insert
 
@@ -104,6 +107,7 @@ struct Collection {
 struct Table {
     float left = 0, top = 0, right = 0, bottom = 0;
     float slope = 6.5f;  // tilt of the playfield, in degrees
+    float difficulty = 0.2f;  // 0 to 1: how much of the parts' scatter applies
     std::string playfieldImage;            // name as stored in the table
     std::vector<uint8_t> playfield;        // encoded file (PNG, JPEG, ...), may be empty
     std::string script;                    // VBScript source

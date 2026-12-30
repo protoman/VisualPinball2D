@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
 #include "backglass.hpp"
+#include "dmd.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 #include <SDL_image.h>
 
@@ -103,6 +105,7 @@ bool loadBackglass(const std::string& path, Backglass& out) {
     in.read(xml.data(), std::streamsize(xml.size()));
     size_t at = 0;
     Element e;
+    std::map<int, Backglass::Led> rows;  // every score display, in the order of their numbers
     while (nextElement(xml, at, e)) {
         if (e.name == "BackglassImage") {
             out.image = base64(e.get("Value"));
@@ -113,6 +116,7 @@ bool loadBackglass(const std::string& path, Backglass& out) {
             l.rom = e.number("RomID");
             l.inverted = e.number("RomInverted") != 0;
             l.initial = e.number("InitialState") != 0;
+            l.bulb = e.number("ID");
             l.id = e.number("B2SID");
             l.value = e.number("B2SValue");
             l.x = e.number("LocX");
@@ -121,10 +125,42 @@ bool loadBackglass(const std::string& path, Backglass& out) {
             l.height = e.number("Height");
             l.image = base64(e.get("Image"));
             if (!l.image.empty() && l.width > 0 && l.height > 0) out.lamps.push_back(std::move(l));
+        } else if (e.name == "Animation") {
+            Backglass::Animation a;
+            a.name = e.get("Name");
+            a.interval = std::clamp(e.number("Interval"), 10, 10000);
+            a.loops = std::max(0, e.number("Loops"));
+            a.autostart = e.number("StartAnimationAtBackglassStartup") != 0;
+            if (out.animations.size() < 100) out.animations.push_back(std::move(a));
+        } else if (e.name == "AnimationStep") {
+            if (out.animations.empty() || out.animations.back().steps.size() >= 1000) continue;
+            const auto list = [&e](const char* name) {
+                std::vector<int> ids;
+                std::stringstream in(e.get(name));
+                for (std::string one; std::getline(in, one, ',') && ids.size() < 1000;) ids.push_back(std::atoi(one.c_str()));
+                return ids;
+            };
+            out.animations.back().steps.push_back(
+                {list("On"), list("Off"), std::clamp(e.number("WaitLoopsAfterOn"), 0, 1000),
+                 std::clamp(e.number("WaitLoopsAfterOff"), 0, 1000)});
         } else if (e.name == "Score") {
+            const int digits = std::clamp(e.number("Digits"), 1, 32);
+            if (e.get("ReelType").rfind("EMR", 0) != 0) {
+                Backglass::Led l;
+                l.digits = digits;
+                l.x = e.number("LocX");
+                l.y = e.number("LocY");
+                l.width = e.number("Width");
+                l.height = e.number("Height");
+                int r = 0, g = 0, b = 0;
+                if (std::sscanf(e.get("ReelLitColor").c_str(), "%d.%d.%d", &r, &g, &b) == 3)
+                    l.r = uint8_t(r), l.g = uint8_t(g), l.b = uint8_t(b);
+                rows[e.number("ID")] = l;
+                continue;
+            }
+            rows[e.number("ID")].digits = digits;  // numbered along with the rest
             Backglass::Reel r;
             r.type = e.get("ReelType");
-            if (r.type.rfind("EMR", 0) != 0) continue;  // lit digits are shown above the table
             r.player = e.number("B2SPlayerNo");
             r.digits = std::clamp(e.number("Digits"), 1, 16);
             r.x = e.number("LocX");
@@ -136,7 +172,39 @@ bool loadBackglass(const std::string& path, Backglass& out) {
             out.pictures[e.get("Name")] = base64(e.get("Image"));
         }
     }
+    int next = 1;
+    for (auto& [id, row] : rows) {
+        row.first = next;
+        next += row.digits;
+        if (row.width > 0 && row.height > 0) out.leds.push_back(row);
+    }
     return !out.image.empty();
+}
+
+std::map<int, bool> animationAt(const Backglass::Animation& a, long ms) {
+    // In order: a step's "on" lamps and its wait, then its "off" lamps and wait.
+    long whole = 0;
+    for (const auto& step : a.steps)
+        whole += (step.on.empty() ? 0 : std::max(1, step.waitOn)) + (step.off.empty() ? 0 : std::max(1, step.waitOff));
+    std::map<int, bool> held;
+    if (whole <= 0 || ms < 0) return held;
+    long at = ms / a.interval;
+    if (a.loops > 0 && at >= whole * a.loops) return held;
+    const bool again = at >= whole;  // what the last round left still stands
+    at %= whole;
+    for (int round = again ? 0 : 1; round < 2; ++round) {
+        long t = 0;
+        for (const auto& step : a.steps) {
+            for (const bool on : {true, false}) {
+                const auto& bulbs = on ? step.on : step.off;
+                if (bulbs.empty()) continue;
+                if (round == 1 && t > at) return held;
+                for (const int bulb : bulbs) held[bulb] = on;
+                t += std::max(1, on ? step.waitOn : step.waitOff);
+            }
+        }
+    }
+    return held;
 }
 
 bool backglassLit(const Backglass::Lamp& lamp, const BackglassState& state) {
@@ -208,11 +276,36 @@ void BackglassView::draw(const BackglassState& state, const SDL_FRect& area) {
     };
     const SDL_FRect whole = place(0, 0, float(width_), float(height_));
     SDL_RenderCopyF(renderer_, picture_, nullptr, &whole);
+    std::map<int, bool> held;  // by animations
+    const uint32_t now = SDL_GetTicks();
+    for (const auto& a : glass_.animations) {
+        const auto started = state.animations.find(a.name);
+        const unsigned start = started != state.animations.end() ? started->second : 0;
+        if (!start && !a.autostart) {
+            running_.erase(a.name);
+            continue;
+        }
+        auto& run = running_.try_emplace(a.name, Running{start, now}).first->second;
+        if (run.start != start) run = {start, now};
+        for (const auto& [bulb, on] : animationAt(a, long(now - run.since))) held[bulb] = on;
+    }
     for (size_t i = 0; i < glass_.lamps.size(); ++i) {
         const auto& lamp = glass_.lamps[i];
-        if (!lamps_[i] || !backglassLit(lamp, state)) continue;
+        const auto animated = held.find(lamp.bulb);
+        if (!lamps_[i] || !(animated != held.end() ? animated->second : backglassLit(lamp, state))) continue;
         const SDL_FRect to = place(float(lamp.x), float(lamp.y), float(lamp.width), float(lamp.height));
         SDL_RenderCopyF(renderer_, lamps_[i], nullptr, &to);
+    }
+    for (const auto& row : glass_.leds) {
+        const float cell = float(row.width) / float(row.digits);
+        for (int d = 0; d < row.digits; ++d) {
+            const auto found = state.leds.find(row.first + d);
+            if (found == state.leds.end() || !found->second) continue;
+            const SDL_FRect to = place(float(row.x) + float(d) * cell + cell * 0.1f, float(row.y),
+                                       cell * 0.8f, float(row.height));
+            SDL_SetRenderDrawColor(renderer_, row.r, row.g, row.b, 255);
+            drawSegmentDigit(renderer_, found->second, to, std::max(1.f, to.w / 8));
+        }
     }
     for (const auto& reel : glass_.reels) {
         long value = 0;

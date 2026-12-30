@@ -273,6 +273,13 @@ bool display(std::vector<uint8_t>& out, int& width, int& height, unsigned& frame
     return true;
 }
 
+std::vector<uint16_t> segments() {
+    const std::lock_guard<std::mutex> hold(lock);
+    std::vector<uint16_t> out;
+    for (const auto& entry : digits) out.insert(out.end(), entry.second.segments.begin(), entry.second.segments.end());
+    return out;
+}
+
 void mix(int16_t* stereo, int count, float volume) {
     const std::lock_guard<std::mutex> hold(lock);
     for (int i = 0; i < count * 2 && !sound.empty(); ++i) {
@@ -296,6 +303,7 @@ int mech(int) { return 0; }
 int gi(int) { return 0; }
 int dip(int) { return 0; }
 void setDip(int, int) {}
+std::vector<uint16_t> segments() { return {}; }
 void setSolMask(int, int) {}
 Changes changedSolenoids() { return {}; }
 Changes changedLamps() { return {}; }

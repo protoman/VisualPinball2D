@@ -91,7 +91,7 @@ private:
     Shape swung(const Shape& shape, float degrees) const;
     Shape within(const Shape& shape, const SDL_FRect& patch) const;
     // How each part is drawn in the cache.
-    struct Drawn { bool visible = true; std::string image; int opacity = -1, glow = 0; unsigned moves = 0; };
+    struct Drawn { bool visible = true; std::string image; int opacity = -1, glow = 0; unsigned moves = 0; uint32_t color = 0xffffff; };
     std::vector<Drawn> drawn_;
     std::vector<bool> shaped_;        // parts that have artwork
     std::vector<Shape> flashes_;

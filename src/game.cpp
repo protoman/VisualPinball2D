@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <deque>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -288,6 +289,27 @@ std::string argument(const Args& a, size_t i) {
     VariantClear(&s);
     return text;
 }
+// The texts of an array, as far as there is one.
+std::vector<std::string> strings(const VARIANT& v) {
+    std::vector<std::string> out;
+    VARIANT value;
+    VariantInit(&value);
+    if (SUCCEEDED(VariantCopyInd(&value, const_cast<VARIANT*>(&v))) && V_VT(&value) == (VT_ARRAY | VT_VARIANT)) {
+        LONG low = 0, high = -1;
+        SafeArrayGetLBound(V_ARRAY(&value), 1, &low);
+        SafeArrayGetUBound(V_ARRAY(&value), 1, &high);
+        for (LONG i = low; i <= high && out.size() < 100; ++i) {
+            VARIANT one;
+            VariantInit(&one);
+            SafeArrayGetElement(V_ARRAY(&value), &i, &one);
+            out.push_back(argument({one}, 0).substr(0, 60));
+            VariantClear(&one);
+        }
+    }
+    VariantClear(&value);
+    return out;
+}
+
 std::wstring widened(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
 void write(const std::string& text) {
@@ -416,6 +438,22 @@ Object& backglassServer() {
         const auto score = [](int player, const Args& a, size_t i) {
             if (backglassState && i < a.size()) backglassState->scores[player] = long(toNumber(a[i]));
         };
+        server.method("b2sstartanimation", [](const Args& a, VARIANT*) {
+            if (backglassState && backglassState->animations.size() < 100)
+                ++backglassState->animations[argument(a, 0)];
+        });
+        server.method("b2sstopanimation", [](const Args& a, VARIANT*) {
+            if (backglassState) backglassState->animations.erase(argument(a, 0));
+        });
+        server.method("b2sstopallanimations", [](const Args&, VARIANT*) {
+            if (backglassState) backglassState->animations.clear();
+        });
+        server.method("b2sisanimationrunning", [](const Args& a, VARIANT* out) {
+            setBool(out, backglassState && backglassState->animations.count(argument(a, 0)) != 0);
+        });
+        server.method("b2ssetled", [](const Args& a, VARIANT*) {
+            if (backglassState && a.size() > 1) backglassState->leds[number(a, 0)] = uint32_t(number(a, 1));
+        });
         server.method("b2ssetscoreplayer", [score](const Args& a, VARIANT*) { score(number(a, 0), a, 1); });
         for (int player = 1; player <= 6; ++player) {
             const std::string n = std::to_string(player);
@@ -431,12 +469,54 @@ Object& backglassServer() {
     return server;
 }
 
+Object* newUltra();
+Object* newFlexDevice();
+
 // "FlexDMD.FlexDMD": what a script puts on it is kept in FlexScreen and
 // FlexActor for the window to draw. Everything here lasts until the next game.
-struct FlexThing {
+// An animation a script builds for an actor, and one going on. Times are in ms.
+struct FlexAction {
+    enum class Kind { Wait, Show, Move, Blink, Sequence, Parallel, Repeat, AddChild, RemoveChild, Remove };
     Object object;
+    Kind kind = Kind::Wait;
+    float x = 0, y = 0;
+    long ms = 0, hidden = 0;
+    bool show = true;
+    int times = -1;  // below 0: for ever
+    const FlexActor* child = nullptr;
+    std::vector<const FlexAction*> parts;
+};
+struct FlexRun {
+    const FlexAction* action = nullptr;
+    long t = 0;
+    size_t at = 0;
+    int count = 0;
+    float fromX = 0, fromY = 0;
+    std::vector<FlexRun> parts;
+};
+struct FlexThing {
+    Object object, factory;
     FlexActor own;
     FlexActor* actor = &own;  // the stage's is its screen's
+    std::vector<FlexRun> running;
+};
+// UltraDMD: scenes of two lines, shown one after another, and a scoreboard in
+// between. It is drawn with the same actors.
+struct UltraScene {
+    std::string background, top, bottom;
+    int topBright = 15, bottomBright = 15;
+    long ms = 0;
+};
+struct FlexDevice;
+struct Ultra {
+    Object object;
+    FlexDevice* device = nullptr;
+    FlexActor back, lines[8];
+    std::deque<UltraScene> queue;
+    long shown = 0;  // ms the front scene has been up
+    UltraScene board;
+    std::string corners[6];  // four scores, lower left and right
+    int players = 0, up = 0;
 };
 struct FlexDevice {
     Object object;
@@ -446,8 +526,161 @@ struct FlexDevice {
 struct Flex {
     std::vector<std::unique_ptr<FlexDevice>> devices;
     std::vector<std::unique_ptr<FlexThing>> things;
+    std::vector<std::unique_ptr<FlexAction>> actions;
+    std::unique_ptr<Ultra> ultra;
     static constexpr size_t kMost = 4000;
 } flex;
+
+FlexAction* flexAction(const VARIANT& v) {
+    VARIANT value;
+    VariantInit(&value);
+    FlexAction* found = nullptr;
+    if (SUCCEEDED(VariantCopyInd(&value, const_cast<VARIANT*>(&v))) && V_VT(&value) == VT_DISPATCH) {
+        for (auto& a : flex.actions)
+            if (static_cast<IDispatch*>(&a->object) == V_DISPATCH(&value)) found = a.get();
+    }
+    VariantClear(&value);
+    return found;
+}
+
+FlexAction* newAction(FlexAction::Kind kind, VARIANT* out) {
+    if (flex.actions.size() >= Flex::kMost) {
+        setLong(out, 0);
+        return nullptr;
+    }
+    flex.actions.push_back(std::make_unique<FlexAction>());
+    FlexAction& a = *flex.actions.back();
+    a.kind = kind;
+    a.object.method("add", [&a](const Args& v, VARIANT*) {
+        const FlexAction* part = v.empty() ? nullptr : flexAction(v[0]);
+        if (part && part != &a && a.parts.size() < 200) a.parts.push_back(part);
+    });
+    giveObject(a.object, out);
+    return &a;
+}
+
+FlexRun flexRun(const FlexAction* action, int depth = 0) {
+    FlexRun run;
+    run.action = action;
+    if (depth < 12)  // a sequence may be put inside itself
+        for (const FlexAction* part : action->parts) run.parts.push_back(flexRun(part, depth + 1));
+    return run;
+}
+
+void flexRestart(FlexRun& run) {
+    run.t = 0, run.at = 0, run.count = 0;
+    for (FlexRun& part : run.parts) flexRestart(part);
+}
+
+// One millisecond of an animation; true when it is over.
+bool flexAdvance(FlexRun& run, FlexActor& actor) {
+    using Kind = FlexAction::Kind;
+    const FlexAction& a = *run.action;
+    switch (a.kind) {
+        case Kind::Wait: return ++run.t >= a.ms;
+        case Kind::Show: actor.visible = a.show; return true;
+        case Kind::Move: {
+            if (run.t == 0) run.fromX = actor.x, run.fromY = actor.y;
+            const float k = a.ms > 0 ? std::min(1.f, float(++run.t) / float(a.ms)) : 1.f;
+            actor.x = run.fromX + (a.x - run.fromX) * k, actor.y = run.fromY + (a.y - run.fromY) * k;
+            return k >= 1;
+        }
+        case Kind::Blink: {
+            const long round = std::max(1L, a.ms + a.hidden);
+            if (a.times >= 0 && run.t >= round * a.times) return true;
+            actor.visible = run.t++ % round < a.ms;
+            return false;
+        }
+        case Kind::Sequence:
+            // Those that take no time all happen together.
+            while (run.at < run.parts.size() && flexAdvance(run.parts[run.at], actor)) {
+                const Kind done = run.parts[run.at++].action->kind;
+                if (done == Kind::Wait || done == Kind::Move || done == Kind::Blink) break;
+            }
+            return run.at >= run.parts.size();
+        case Kind::Parallel: {
+            bool over = true;
+            for (FlexRun& part : run.parts) {
+                if (part.t < 0) continue;  // finished
+                if (flexAdvance(part, actor)) part.t = -1;
+                else over = false;
+            }
+            return over;
+        }
+        case Kind::Repeat:
+            if (run.parts.empty()) return true;
+            if (flexAdvance(run.parts[0], actor)) {
+                flexRestart(run.parts[0]);
+                if (a.times >= 0 && ++run.count >= a.times) return true;
+            }
+            return false;
+        case Kind::AddChild:
+            if (a.child && a.child != &actor && actor.children.size() < 500) actor.children.push_back(a.child);
+            return true;
+        case Kind::RemoveChild:
+            actor.children.erase(std::remove(actor.children.begin(), actor.children.end(), a.child), actor.children.end());
+            return true;
+        case Kind::Remove: {
+            const auto from = [&actor](FlexActor& parent) {
+                parent.children.erase(std::remove(parent.children.begin(), parent.children.end(), &actor),
+                                      parent.children.end());
+            };
+            for (auto& t : flex.things) from(*t->actor);
+            for (auto& d : flex.devices) from(d->screen.stage);
+            return true;
+        }
+    }
+    return true;
+}
+
+void flexAnimate(FlexThing& t) {
+    for (size_t i = 0; i < t.running.size();) {
+        if (flexAdvance(t.running[i], *t.actor)) t.running.erase(t.running.begin() + i);
+        else ++i;
+    }
+}
+
+// Lays out what UltraDMD is to show now.
+void ultraShow(Ultra& u) {
+    FlexActor& stage = u.device->screen.stage;
+    stage.children.clear();
+    const auto line = [&](int n, const std::string& text, float x, float y, int align, int bright) {
+        if (text.empty() || bright < 0) return;
+        FlexActor& a = u.lines[n];
+        a.kind = FlexActor::Kind::Label;
+        a.text = text.substr(0, 40), a.x = x, a.y = y, a.align = align;
+        const int level = 60 + 13 * std::clamp(bright, 0, 15);
+        a.color = uint32_t(level) | uint32_t(level * 5 / 8) << 8;  // amber
+        stage.children.push_back(&a);
+    };
+    const UltraScene& s = u.queue.empty() ? u.board : u.queue.front();
+    if (!s.background.empty()) {
+        u.back.kind = FlexActor::Kind::Video;
+        u.back.file = s.background, u.back.width = 128, u.back.height = 32;
+        stage.children.push_back(&u.back);
+    }
+    if (!u.queue.empty()) {  // alignment 4 is by the middle
+        line(0, s.top, 64, s.bottom.empty() ? 16 : 9, 4, s.topBright);
+        line(1, s.bottom, 64, s.top.empty() ? 16 : 23, 4, s.bottomBright);
+    } else if (u.players > 0) {
+        const float at[4][2] = {{1, 1}, {127, 1}, {1, 11}, {127, 11}};
+        for (int i = 0; i < std::min(u.players, 4); ++i)
+            line(i, u.corners[i], at[i][0], at[i][1], i % 2 ? 2 : 0, i + 1 == u.up ? 15 : 6);
+        line(4, u.corners[4], 1, 23, 0, 9);
+        line(5, u.corners[5], 127, 23, 2, 9);
+    }
+}
+
+// One millisecond of everything on the displays.
+void flexStep() {
+    for (auto& t : flex.things) flexAnimate(*t);
+    for (auto& d : flex.devices) flexAnimate(d->stage);
+    if (Ultra* u = flex.ultra.get(); u && !u->queue.empty() && ++u->shown >= u->queue.front().ms) {
+        u->queue.pop_front();
+        u->shown = 0;
+        ultraShow(*u);
+    }
+}
 
 FlexThing* flexThing(const VARIANT& v) {
     VARIANT value;
@@ -468,6 +701,44 @@ void flexNumber(Object& o, const char* name, T& field) {
         [&field](const VARIANT& v) {
             field = std::is_same_v<T, bool> ? T(toNumber(v) != 0) : T(int64_t(toNumber(v)));
         });
+}
+
+// The maker of animations, whose times are in seconds.
+void setUpFactory(Object& f) {
+    using Kind = FlexAction::Kind;
+    const auto ms = [](const Args& a, size_t i) {
+        return i < a.size() ? long(std::clamp(toNumber(a[i]), 0.0, 3600.0) * 1000) : 0L;
+    };
+    f.method("wait", [ms](const Args& a, VARIANT* out) {
+        if (FlexAction* x = newAction(Kind::Wait, out)) x->ms = ms(a, 0);
+    });
+    f.method("show", [](const Args& a, VARIANT* out) {
+        if (FlexAction* x = newAction(Kind::Show, out)) x->show = a.empty() || toNumber(a[0]) != 0;
+    });
+    f.method("moveto", [ms](const Args& a, VARIANT* out) {
+        FlexAction* x = a.size() > 1 ? newAction(Kind::Move, out) : nullptr;
+        if (x) x->x = float(toNumber(a[0])), x->y = float(toNumber(a[1])), x->ms = ms(a, 2);
+    });
+    f.method("blink", [ms](const Args& a, VARIANT* out) {
+        if (FlexAction* x = newAction(Kind::Blink, out))
+            x->ms = ms(a, 0), x->hidden = ms(a, 1), x->times = a.size() > 2 ? number(a, 2) : -1;
+    });
+    f.method("sequence", [](const Args&, VARIANT* out) { newAction(Kind::Sequence, out); });
+    f.method("parallel", [](const Args&, VARIANT* out) { newAction(Kind::Parallel, out); });
+    f.method("repeat", [](const Args& a, VARIANT* out) {
+        const FlexAction* part = a.empty() ? nullptr : flexAction(a[0]);
+        if (FlexAction* x = newAction(Kind::Repeat, out)) {
+            x->times = a.size() > 1 ? number(a, 1) : -1;
+            if (part) x->parts.push_back(part);
+        }
+    });
+    for (const auto& [name, kind] : {std::pair<const char*, Kind>{"addchild", Kind::AddChild},
+                                     {"removechild", Kind::RemoveChild}})
+        f.method(name, [kind = kind](const Args& a, VARIANT* out) {
+            const FlexThing* child = a.empty() ? nullptr : flexThing(a[0]);
+            if (FlexAction* x = newAction(kind, out)) x->child = child ? child->actor : nullptr;
+        });
+    f.method("removefromparent", [](const Args&, VARIANT* out) { newAction(Kind::Remove, out); });
 }
 
 void setUpThing(FlexThing& t) {
@@ -512,6 +783,13 @@ void setUpThing(FlexThing& t) {
         if (child && child->actor != &a && a.children.size() < 500) a.children.push_back(child->actor);
     });
     o.method("removeall", [&a](const Args&, VARIANT*) { a.children.clear(); });
+    o.property("actionfactory", [&t](VARIANT* out) { giveObject(t.factory, out); });
+    o.method("addaction", [&t](const Args& v, VARIANT*) {
+        const FlexAction* action = v.empty() ? nullptr : flexAction(v[0]);
+        if (action && t.running.size() < 50) t.running.push_back(flexRun(action));
+    });
+    o.method("clearactions", [&t](const Args&, VARIANT*) { t.running.clear(); });
+    setUpFactory(t.factory);
     o.method("removeactor", [&a](const Args& v, VARIANT*) {
         if (const FlexThing* child = v.empty() ? nullptr : flexThing(v[0]))
             a.children.erase(std::remove(a.children.begin(), a.children.end(), child->actor), a.children.end());
@@ -580,6 +858,9 @@ Object* newFlexDevice() {
             }
             VariantClear(&value);
         });
+    d.object.method("newultradmd", [](const Args&, VARIANT* out) {
+        if (Object* ultra = newUltra()) giveObject(*ultra, out);
+    });
     d.object.method("newgroup", [](const Args& a, VARIANT* out) {
         newThing(FlexActor::Kind::Group, argument(a, 0), out);
     });
@@ -619,6 +900,70 @@ Object* newFlexDevice() {
         t->own.text = argument(a, 2).substr(0, 200);
     });
     return &d.object;
+}
+
+Object* newUltra() {
+    if (flex.ultra) return &flex.ultra->object;
+    if (!newFlexDevice()) return nullptr;
+    flex.ultra = std::make_unique<Ultra>();
+    Ultra& u = *flex.ultra;
+    u.device = flex.devices.back().get();
+    u.device->screen.run = true;
+    Object& o = u.object;
+    for (const char* name : {"init", "setvisiblevirtualdmd", "setprojectfolder", "setvideostretchmode", "settablefilename"})
+        o.method(name, [](const Args&, VARIANT*) {});
+    const auto clear = [&u](const Args&, VARIANT*) {
+        u.queue.clear(), u.players = 0, u.board = {}, u.shown = 0;
+        ultraShow(u);
+    };
+    for (const char* name : {"clear", "uninit"}) o.method(name, clear);
+    for (const char* name : {"cancelrendering", "cancelrenderingwithid"})
+        o.method(name, [&u](const Args&, VARIANT*) {
+            u.queue.clear(), u.shown = 0;
+            ultraShow(u);
+        });
+    o.method("isrendering", [&u](const Args&, VARIANT* out) { setBool(out, !u.queue.empty()); });
+    for (const char* name : {"getmajorversion", "getminorversion"}) o.method(name, [](const Args&, VARIANT* out) { setLong(out, 1); });
+    const auto add = [&u](UltraScene scene) {
+        if (u.queue.size() >= 50) return;
+        u.queue.push_back(std::move(scene));
+        if (u.queue.size() == 1) u.shown = 0, ultraShow(u);
+    };
+    const auto text = [](const Args& a, size_t i) { return i < a.size() ? argument(a, i) : std::string(); };
+    const auto whole = [](const Args& a, size_t i, int otherwise) { return i < a.size() ? number(a, i) : otherwise; };
+    // Background, top text and its two brightnesses, the same of the bottom
+    // text, how it comes in, ms, how it goes. "WithId" ones have two more first.
+    const std::pair<const char*, size_t> scenes[] = {
+        {"displayscene00", 0}, {"displayscene00ex", 0}, {"displayscene00exwithid", 2}};
+    for (const auto& [name, skip] : scenes)
+        o.method(name, [add, text, whole, skip = skip](const Args& a, VARIANT*) {
+            add({text(a, skip), text(a, skip + 1), text(a, skip + 4), whole(a, skip + 2, 15), whole(a, skip + 5, 15),
+                 std::clamp(long(whole(a, skip + 8, 2000)), 1L, 60000L)});
+        });
+    // An id, a background, the text and its brightnesses, in, ms, out.
+    o.method("displayscene01", [add, text, whole](const Args& a, VARIANT*) {
+        add({text(a, 1), text(a, 2), {}, whole(a, 3, 15), 15, std::clamp(long(whole(a, 6, 2000)), 1L, 60000L)});
+    });
+    o.method("displaytext", [add, text, whole](const Args& a, VARIANT*) {
+        add({{}, text(a, 0), {}, whole(a, 1, 15), 15, 2000});
+    });
+    o.method("modifyscene00", [&u, text](const Args& a, VARIANT*) {
+        if (u.queue.empty()) return;
+        u.queue.front().top = text(a, 1), u.queue.front().bottom = text(a, 2);
+        ultraShow(u);
+    });
+    o.method("setscoreboardbackgroundimage", [&u, text](const Args& a, VARIANT*) {
+        u.board.background = text(a, 0);
+        ultraShow(u);
+    });
+    // Players, whose turn, four scores, lower left and lower right.
+    for (const char* name : {"displayscoreboard", "displayscoreboard00"})
+        o.method(name, [&u, text, whole](const Args& a, VARIANT*) {
+            u.players = whole(a, 0, 1), u.up = whole(a, 1, 1);
+            for (size_t i = 0; i < 6; ++i) u.corners[i] = text(a, 2 + i);
+            ultraShow(u);
+        });
+    return &o;
 }
 
 HRESULT createStandIn(const WCHAR* progid, IClassFactory*, IUnknown** out) {
@@ -671,6 +1016,12 @@ HRESULT createStandIn(const WCHAR* progid, IClassFactory*, IUnknown** out) {
     }();
     if (!romGame.empty() && lower(narrow(progid)) == "vpinmame.controller") {
         *out = static_cast<IDispatch*>(&romController());
+        return S_OK;
+    }
+    if (lower(narrow(progid)) == "ultradmd.dmdobject") {
+        Object* const ultra = newUltra();
+        if (!ultra) return CLASS_E_CLASSNOTAVAILABLE;
+        *out = static_cast<IDispatch*>(ultra);
         return S_OK;
     }
     if (lower(narrow(progid)) == "flexdmd.flexdmd") {
@@ -750,6 +1101,7 @@ std::string resolveMe(const std::string& script, const std::set<std::string>& it
 struct Game::Script : public IActiveScriptSite {
     // Virtual key codes handed to Table_KeyDown.
     static constexpr int kLeftKey = 42, kRightKey = 54, kPlungerKey = 28;
+    static constexpr int kLeftMagnaKey = 29, kRightMagnaKey = 157;
     static constexpr int kStartKey = 2, kCoinKey = 6, kLeftTiltKey = 44, kRightTiltKey = 53, kCenterTiltKey = 57;
 
     struct Element {
@@ -759,6 +1111,8 @@ struct Game::Script : public IActiveScriptSite {
         long due = 0;
         float light = 0;
         float brightness = 1;  // lamps fade through this and stay switched on
+        float level = 0;       // how far a lamp has warmed up, 0 to 1
+        float intensity = 1, fullIntensity = 1, fadeUp = 0, fadeDown = 0;  // lamps
         uint32_t color = 0, color2 = 0;  // lamps
         std::string text;   // text boxes
         double value = 0;   // reels
@@ -794,6 +1148,8 @@ struct Game::Script : public IActiveScriptSite {
     std::map<std::string, float> materialOpacity;  // by lower-case name, once a script sets it
     std::vector<SoundRequest> sounds;
     std::map<std::string, std::string>* values = nullptr;  // what SaveValue keeps
+    std::vector<TableOption> options;                      // what the table offers
+    std::vector<size_t> lamps;                             // the elements that are lamps
     long now = 0;
 
     Script(const Table& t, Physics& p) : table(t), physics(p) {}
@@ -870,6 +1226,9 @@ struct Game::Script : public IActiveScriptSite {
         field(*slot, "y", [](Ball& b) -> float& { return b.pos.y; }, 1);
         field(*slot, "velx", [](Ball& b) -> float& { return b.vel.x; }, 100);
         field(*slot, "vely", [](Ball& b) -> float& { return b.vel.y; }, 100);
+        // Angular momentum about the upright axis: a ball's inertia, 250, times
+        // radians per 10 ms, against our speed at the surface in units a second.
+        field(*slot, "angmomz", [](Ball& b) -> float& { return b.spin; }, 10);
         slot->property(  // upwards
             "velz",
             [this, id](VARIANT* out) {
@@ -929,7 +1288,10 @@ struct Game::Script : public IActiveScriptSite {
         e.color2 = item.color2;
         e.interval_ = float(item.blinkInterval);
         e.pattern = item.blinkPattern;
+        e.intensity = e.fullIntensity = item.intensity;
+        e.fadeUp = item.fadeUp, e.fadeDown = item.fadeDown;
         e.opacity = item.alpha;
+        if (item.type == ItemType::Primitive) e.color = 0xffffff;  // no tint
         e.material = item.material;
         for (int i = 0; i < 9; ++i) e.pose[i] = item.rotTra[i];
         e.pose[9] = item.center.x, e.pose[10] = item.center.y, e.pose[11] = item.z;
@@ -987,12 +1349,12 @@ struct Game::Script : public IActiveScriptSite {
                 o.method("rotatetoend", [this, index](const Args&, VARIANT*) { physics.setFlipper(index, true); });
                 o.method("rotatetostart", [this, index](const Args&, VARIANT*) { physics.setFlipper(index, false); });
                 o.property("startangle", [&item](VARIANT* out) { setNumber(out, item.startAngle); });
-                o.property("endangle", [&item](VARIANT* out) { setNumber(out, item.endAngle); });
                 o.property("length", [&item](VARIANT* out) { setNumber(out, item.length); });
                 // Settings of VPinball's flipper that table scripts read back.
                 // Settings of VPinball's flipper, which scripts tune as they play.
                 for (const auto& [name, start] : {std::pair<const char*, float Flipper::*>{"return", &Flipper::returnStrength},
                                                    {"rampup", &Flipper::rampUp},
+                                                   {"endangle", &Flipper::up},
                                                    {"mass", &Flipper::mass},
                                                    {"elasticity", &Flipper::elasticity},
                                                    {"elasticityfalloff", &Flipper::falloff},
@@ -1021,6 +1383,11 @@ struct Game::Script : public IActiveScriptSite {
                 });
                 break;
             case ItemType::Plunger:
+                // Where the rod is: 25 pulled right back, its park position at rest.
+                o.property("position", [this, &item](VARIANT* out) {
+                    const float travel = physics.plungerDrawnPull(0);
+                    setNumber(out, 25 * (item.parkPosition + travel * (1 - item.parkPosition)));
+                });
                 o.method("pullback", [this](const Args&, VARIANT*) { physics.setPlunger(true); });
                 o.method("pullbackandretract", [this](const Args&, VARIANT*) { physics.setPlunger(true); });
                 o.method("fire", [this](const Args&, VARIANT*) { physics.firePlunger(); });
@@ -1028,6 +1395,12 @@ struct Game::Script : public IActiveScriptSite {
                 o.property(
                     "firespeed", [&item](VARIANT* out) { setNumber(out, item.fireSpeed); },
                     [this](const VARIANT& v) { physics.setFireSpeed(float(toNumber(v))); });
+                o.property(
+                    "mechstrength", [this](VARIANT* out) { setNumber(out, physics.momentum()); },
+                    [this](const VARIANT& v) { physics.setMomentum(float(toNumber(v))); });
+                o.property(
+                    "pullspeed", [this](VARIANT* out) { setNumber(out, physics.pullSpeed()); },
+                    [this](const VARIANT& v) { physics.setPullSpeed(float(toNumber(v))); });
                 break;
             case ItemType::Bumper:
                 o.property(
@@ -1061,6 +1434,10 @@ struct Game::Script : public IActiveScriptSite {
                     "intensityscale", [&e](VARIANT* out) { setNumber(out, e.brightness); },
                     [&e](const VARIANT& v) { e.brightness = float(toNumber(v)); });
                 o.member("imagea") = o.member("image");
+                for (const auto& [name, at] : {std::pair<const char*, int>{"x", 9}, {"y", 10}, {"height", 11}})
+                    o.property(
+                        name, [&e, at = at](VARIANT* out) { setNumber(out, e.pose[at]); },
+                        [&e, at = at](const VARIANT& v) { e.pose[at] = float(toNumber(v)); });
                 break;
             case ItemType::Primitive: {
                 o.property(
@@ -1072,6 +1449,12 @@ struct Game::Script : public IActiveScriptSite {
                             e.material = narrow(V_BSTR(&s));
                         VariantClear(&s);
                     });
+                o.property(
+                    "color", [&e](VARIANT* out) { setLong(out, int(e.color)); },
+                    [&e](const VARIANT& v) { e.color = uint32_t(toNumber(v)); });
+                o.property(
+                    "opacity", [&e](VARIANT* out) { setNumber(out, e.opacity); },
+                    [&e](const VARIANT& v) { e.opacity = float(toNumber(v)); });
                 o.property(
                     "blenddisablelighting", [&e](VARIANT* out) { setNumber(out, e.glow); },
                     [&e](const VARIANT& v) { e.glow = float(toNumber(v)); });
@@ -1163,6 +1546,15 @@ struct Game::Script : public IActiveScriptSite {
                 o.property(
                     "intensityscale", [&e](VARIANT* out) { setNumber(out, e.brightness); },
                     [&e](const VARIANT& v) { e.brightness = float(toNumber(v)); });
+                o.property(
+                    "intensity", [&e](VARIANT* out) { setNumber(out, e.intensity); },
+                    [&e](const VARIANT& v) { e.intensity = float(toNumber(v)); });
+                o.property(
+                    "fadespeedup", [&e](VARIANT* out) { setNumber(out, e.fadeUp); },
+                    [&e](const VARIANT& v) { e.fadeUp = float(toNumber(v)); });
+                o.property(
+                    "fadespeeddown", [&e](VARIANT* out) { setNumber(out, e.fadeDown); },
+                    [&e](const VARIANT& v) { e.fadeDown = float(toNumber(v)); });
                 break;
             case ItemType::Wall:
             case ItemType::HitTarget:
@@ -1226,8 +1618,8 @@ struct Game::Script : public IActiveScriptSite {
         globals.constant("leftflipperkey", kLeftKey);
         globals.constant("rightflipperkey", kRightKey);
         globals.constant("plungerkey", kPlungerKey);
-        globals.constant("leftmagnasave", 29);
-        globals.constant("rightmagnasave", 157);
+        globals.constant("leftmagnasave", kLeftMagnaKey);
+        globals.constant("rightmagnasave", kRightMagnaKey);
         globals.constant("lefttiltkey", kLeftTiltKey);
         globals.constant("righttiltkey", kRightTiltKey);
         globals.constant("centertiltkey", kCenterTiltKey);
@@ -1250,6 +1642,8 @@ struct Game::Script : public IActiveScriptSite {
             });
         }
         // Things that only affect Visual Pinball's 3D look.
+        globals.property(
+            "disablestaticprerendering", [](VARIANT* out) { setBool(out, false); }, [](const VARIANT&) {});
         // A material's opacity, which scripts fade to light parts up: the name,
         // then the opacity eighth and whether it applies thirteenth.
         globals.method("updatematerial", [this](const Args& a, VARIANT*) {
@@ -1370,6 +1764,7 @@ struct Game::Script : public IActiveScriptSite {
         for (int i = 0; i < int(table.items.size()); ++i) {
             elements.push_back(std::make_unique<Element>());
             setupElement(i);
+            if (table.items[size_t(i)].type == ItemType::Light) lamps.push_back(size_t(i));
             const std::string name = lower(table.items[size_t(i)].name);
             if (isIdentifier(name) && named.emplace(name, &elements.back()->object).second) names.insert(name);
         }
@@ -1378,10 +1773,29 @@ struct Game::Script : public IActiveScriptSite {
         t.constant("width", table.right - table.left);
         t.constant("height", table.bottom - table.top);
         t.preset("showdt", -1);
-        // Option(name, min, max, step, default, ...): we have no options menu, so
-        // every table setting keeps its default.
-        t.method("option", [](const Args& a, VARIANT* out) {
-            if (a.size() > 4) VariantCopyInd(out, const_cast<VARIANT*>(&a[4]));
+        // Option(name, min, max, step, default, unit, names): declares a setting
+        // and gives what the player chose.
+        t.method("option", [this](const Args& a, VARIANT* out) {
+            if (a.size() < 5 || options.size() > 200) return;
+            TableOption o;
+            o.name = argument(a, 0).substr(0, 60);
+            o.min = float(toNumber(a[1]));
+            o.max = std::max(o.min, float(toNumber(a[2])));
+            o.step = float(toNumber(a[3]));
+            if (!(o.step > 0)) o.step = 1;
+            o.value = float(toNumber(a[4]));
+            o.unit = a.size() > 5 ? number(a, 5) : 0;
+            if (a.size() > 6) o.literals = strings(a[6]);
+            if (values) {
+                const auto kept = values->find("option/" + lower(o.name));
+                if (kept != values->end()) o.value = float(std::atof(kept->second.c_str()));
+            }
+            o.value = std::clamp(o.value, o.min, o.max);
+            const auto same = std::find_if(options.begin(), options.end(),
+                                           [&o](const TableOption& other) { return other.name == o.name; });
+            if (same == options.end()) options.push_back(o);
+            else *same = o;
+            setNumber(out, o.value);
         });
         if (named.emplace(lower(table.name), &t).second) names.insert(lower(table.name));
 
@@ -1458,8 +1872,24 @@ struct Game::Script : public IActiveScriptSite {
         }
     }
 
+    // Whether a lamp has its power on now, its blinking counted.
+    bool powered(const Element& e) const {
+        if (e.light == 0) return false;
+        if (e.light != 2 || e.pattern.empty()) return true;  // 2 blinks
+        const long step = now / std::max(1L, long(e.interval_));
+        return e.pattern[size_t(step) % e.pattern.size()] != '0';
+    }
+
     void tick() {
         ++now;
+        for (const size_t i : lamps) {  // a filament takes a moment to glow and to go out
+            Element& e = *elements[i];
+            const float to = powered(e) ? 1.f : 0.f;
+            if (e.level == to) continue;
+            const float speed = to > e.level ? e.fadeUp : e.fadeDown;
+            const float step = speed > 0 && e.fullIntensity > 0 ? std::max(speed / e.fullIntensity, 0.001f) : 1.f;
+            e.level = to > e.level ? std::min(to, e.level + step) : std::max(to, e.level - step);
+        }
         for (size_t i = 0; i < elements.size(); ++i) {
             Element& e = *elements[i];
             if (!e.timerEnabled || now < e.due) continue;
@@ -1533,6 +1963,17 @@ void Game::step() {
     if (++stepped_ % 5000 == 0) persist();
     const size_t sounded = scriptSounds();
     const int drained = physics_->drains(), created = physics_->created();
+    // A machine's score digits go to its backglass, numbered as the server does.
+    if (backglassState == &backglass_ && stepped_ % 20 == 0 && rom::running()) {
+        const auto digits = rom::segments();
+        for (size_t i = 0; i < digits.size() && i < 128; ++i) {
+            const uint32_t bits = digits[i];
+            // Its middle bar is both halves of ours, and its upright middle
+            // bars are ours too: a to f, the left half, dot, ..., right half.
+            backglass_.leds[int(i) + 1] = (bits & 0xff) | (bits & 0x40 ? 0x800u : 0u) |
+                                          (bits & 0x100 ? 0x200u : 0u) | (bits & 0x200 ? 0x2000u : 0u);
+        }
+    }
     physics_->step();
     const auto events = physics_->takeEvents();
     if (houseRules_ && !over())
@@ -1551,6 +1992,7 @@ void Game::step() {
     if (script_) {
         for (const Event& e : events) script_->dispatch(e);
         script_->tick();
+        flexStep();
         // Tables built on the "GLF" framework keep the score in script variables
         // and show it on a second screen, which we put in the score bar.
         if (glf_ && ++sinceStatus_ >= 200) {
@@ -1794,6 +2236,14 @@ void Game::send(Key key, bool down) {
                 code = Script::kStartKey;
                 if (down && coin_) startedAt_ = script_->now, coin_ = false;
                 break;
+            case Key::LeftMagna: code = Script::kLeftMagnaKey; break;
+            // The codes VPXActionKey gives for actions 25 to 28 and 24.
+            case Key::ServiceCancel: code = 1025; break;
+            case Key::ServiceDown: code = 1026; break;
+            case Key::ServiceUp: code = 1027; break;
+            case Key::ServiceEnter: code = 1028; break;
+            case Key::CoinDoor: code = 1024; break;
+            case Key::RightMagna: code = Script::kRightMagnaKey; break;
             case Key::Coin:
                 code = Script::kCoinKey;
                 coin_ = coin_ || down;
@@ -1830,6 +2280,35 @@ std::vector<SoundRequest> Game::takeSounds() {
 bool Game::romRunning() const { return rom::running(); }
 
 void Game::pause(bool on) { rom::pause(on); }
+
+std::string TableOption::shown() const {
+    const long at = std::lround((value - min) / step);
+    if (at >= 0 && at < long(literals.size())) return literals[size_t(at)];
+    if (unit == 1) return std::to_string(std::lround(value * 100)) + "%";
+    char text[32];
+    std::snprintf(text, sizeof text, "%g", double(value));
+    return text;
+}
+
+const std::vector<TableOption>& Game::options() const {
+    static const std::vector<TableOption> none;
+    return script_ ? script_->options : none;
+}
+
+void Game::changeOption(size_t index, int steps) {
+    if (index >= options().size()) return;
+    const TableOption o = script_->options[index];
+    const long last = std::lround((o.max - o.min) / o.step);
+    long at = std::lround((o.value - o.min) / o.step) + steps;
+    at = at < 0 ? last : at > last ? 0 : at;
+    char text[32];
+    std::snprintf(text, sizeof text, "%g", double(o.min + float(at) * o.step));
+    save_.values["option/" + lower(o.name)] = text;
+    script_->options[index].value = std::min(o.max, o.min + float(at) * o.step);
+    const int changed = 1;
+    script_->fire(table_.name + "_OptionEvent", &changed);
+    persist();
+}
 
 // The display the script is showing: one with things on its stage, or else one
 // with segments lit.
@@ -1886,13 +2365,7 @@ void Game::newBall() {
 }
 
 bool Game::lit(int item) const {
-    if (script_) {
-        const auto& e = *script_->elements[size_t(item)];
-        if (e.light == 0 || brightness(item) <= 0.02f) return false;
-        if (e.light != 2 || e.pattern.empty()) return true;  // 2 blinks
-        const long step = script_->now / std::max(1L, long(e.interval_));
-        return e.pattern[size_t(step) % e.pattern.size()] != '0';
-    }
+    if (script_) return brightness(item) > 0.02f;
     // No script to run the lamps, as with tables whose rules are in a ROM:
     // general lighting stays on and the inserts, named L and a number, chase.
     const std::string name = lower(table_.items[size_t(item)].name);
@@ -1911,6 +2384,11 @@ Look Game::look(int item) const {
         const auto found = script_->materialOpacity.find(name);
         if (found != script_->materialOpacity.end()) l.opacity = found->second;
     }
+    const Item& it = table_.items[size_t(item)];
+    if (it.type == ItemType::Primitive) {
+        l.color = e.color & 0xffffff;
+        if (e.opacity != it.alpha) l.opacity = std::clamp(e.opacity / 100, 0.f, 1.f);
+    }
     // Glow counts from where the script first left it dim.
     l.glow = std::clamp((e.glow - 0.3f) / 4, 0.f, 0.6f);
     return l;
@@ -1919,7 +2397,8 @@ Flash Game::flash(int item) const {
     const Item& it = table_.items[size_t(item)];
     if (!script_) return {it.visible ? std::clamp(it.alpha / 100, 0.f, 1.f) : 0, it.color};
     const auto& e = *script_->elements[size_t(item)];
-    return {e.visible ? std::clamp(e.opacity / 100, 0.f, 1.f) * std::clamp(e.brightness, 0.f, 1.f) : 0, e.color};
+    return {e.visible ? std::clamp(e.opacity / 100, 0.f, 1.f) * std::clamp(e.brightness, 0.f, 1.f) : 0, e.color,
+            {e.pose[9] - it.center.x, e.pose[10] - it.center.y}, e.pose[11] - it.z};
 }
 float Game::swing(int item) const { return physics_->swingAngle(item); }
 unsigned Game::moves(int item) const { return script_ ? script_->elements[size_t(item)]->moves : 0; }
@@ -1948,7 +2427,16 @@ float Game::launchPull() const {
     return launchSince_ < 0 ? 0.f : std::min(1.f, float(stepped_ - launchSince_) / 800.f);
 }
 float Game::brightness(int item) const {
-    return script_ ? std::clamp(script_->elements[size_t(item)]->brightness, 0.f, 1.f) : 1.f;
+    if (!script_) return 1;
+    const auto& e = *script_->elements[size_t(item)];
+    float scale = e.brightness;
+    if (table_.items[size_t(item)].type == ItemType::Light && e.fullIntensity > 0) {
+        // One that does not fade has changed already, whatever the clock says.
+        const float to = script_->powered(e) ? 1.f : 0.f;
+        const float level = (to > e.level ? e.fadeUp : e.fadeDown) > 0 ? e.level : to;
+        scale *= level * e.intensity / e.fullIntensity;  // the script may dim it too
+    }
+    return std::clamp(scale, 0.f, 1.f);
 }
 bool Game::visible(int item) const {
     return script_ ? script_->elements[size_t(item)]->visible : table_.items[size_t(item)].visible;

@@ -11,6 +11,10 @@
 #include <vector>
 #include "flex.hpp"
 
+// One digit of a segment display, in the colour the renderer is set to: bits
+// a b c d e f g1 dp h j k g2 l m n, from the lowest.
+void drawSegmentDigit(SDL_Renderer* renderer, uint32_t bits, const SDL_FRect& at, float thickness);
+
 class DmdView {
 public:
     DmdView(SDL_Renderer* renderer, std::string tableFolder);

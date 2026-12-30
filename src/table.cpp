@@ -214,6 +214,8 @@ Item parseItem(const std::vector<uint8_t>& d) {
         else if (r.is("COLR")) item.color = uint32_t(r.i32());
         else if (r.is("COL2")) item.color2 = uint32_t(r.i32());
         else if (r.is("BWTH") && item.type == ItemType::Light) item.intensity = r.f32();
+        else if (r.is("FASP") && item.type == ItemType::Light) item.fadeUp = r.f32();
+        else if (r.is("FASD") && item.type == ItemType::Light) item.fadeDown = r.f32();
         else if (r.is("ELAS")) item.elasticity = r.f32();
         else if (r.is("ELFO")) item.falloff = r.f32();
         else if (r.is("WFCT") || r.is("RFCT") || r.is("FRIC")) item.friction = r.f32();
@@ -239,6 +241,10 @@ Item parseItem(const std::vector<uint8_t>& d) {
         else if (r.is("FORC")) item.force = r.f32();
         else if (r.is("SPDF")) item.fireSpeed = r.f32();
         else if (r.is("MEST")) item.momentum = r.f32();
+        else if (r.is("SPDP") && item.type == ItemType::Plunger) item.pullSpeed = r.f32();
+        else if ((r.is("WSCT") || r.is("RSCT") || r.is("SCAT") || r.is("SCTR")) && item.type != ItemType::Kicker &&
+                 item.type != ItemType::Plunger)
+            item.scatter = std::clamp(r.f32(), 0.f, 20.f);
         else if (r.is("BINT")) item.blinkInterval = r.i32();
         else if (r.is("SLTH")) item.slingThreshold = r.f32();
     }
@@ -372,6 +378,7 @@ Table loadTable(const std::string& path) {
         }
         else if (r.is("ENDB")) break;
     }
+    table.difficulty = std::clamp(difficulty, 0.f, 1.f);
     table.slope = std::clamp(gentlest + (steepest - gentlest) * std::clamp(difficulty, 0.f, 1.f), 0.5f, 15.f);
 
     for (int i = 0; file.has("GameStg/Sound" + std::to_string(i)); ++i) {
