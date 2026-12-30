@@ -39,6 +39,8 @@ constexpr float kHardLanding = 150.f;  // falling speed that counts as a drop
 constexpr float kGuideWidth = 20.f;       // ramps thinner than this only steer the ball
 constexpr int kStuckSteps = 3000;        // this long without moving means stuck
 constexpr float kStuckRadius = 30.f;     // jitter in place counts too
+constexpr float kTipSpeed = 30.f;        // as good as still
+constexpr float kTipPull = 250.f;        // and what tips it off a level edge
 constexpr float kCaptiveReach = 200.f;   // a captive ball does not get farther than this
 constexpr float kSearchSpeed = 700.f;
 constexpr long kForget = 30000;          // steps after which a search is history
@@ -928,7 +930,19 @@ void Physics::kick(int item, float degrees, float speed, float incline) {
 }
 
 int Physics::ballCount(int item) const {
+    // A switch in the playfield has the balls that are on it now.
+    for (const Zone& zone : zones_)
+        if (zone.item == item && zone.type == ItemType::Trigger)
+            return int(std::count_if(balls_.begin(), balls_.end(), [&](const Ball& b) {
+                if (b.under && !zone.catches && zone.z > -kBallRadius) return false;
+                return std::fabs(b.z - zone.z) < 30 && length(b.pos - zone.a) < zone.radius;
+            }));
     return int(std::count_if(balls_.begin(), balls_.end(), [&](const Ball& b) { return b.heldBy == item; }));
+}
+
+void Physics::moveFlipper(int item, Vec2 center) {
+    for (Flipper& f : flippers_)
+        if (f.item == item) f.center = center;
 }
 
 void Physics::nudge(float degrees, float force) {
@@ -1147,6 +1161,11 @@ void Physics::collide(Ball& ball, const Collider& c) {
                                 c.item >= 0 && kickOff_[size_t(c.item)] ? 0.f : c.kick, c.threshold, &kicked,
                                 c.falloff, c.friction, c.scatter);
     if (c.item < 0) return;
+    // Nothing on a real table is exactly level: a ball come to rest on top of a
+    // flat edge, straight across the slope, slowly rolls off one end of it. A
+    // captive ball is meant to stay.
+    if (!ball.captive && away.y < -0.999f * distance && std::fabs(ball.vel.x) < kTipSpeed && std::fabs(ball.vel.y) < kTipSpeed)
+        ball.vel.x += (c.item % 2 ? kTipPull : -kTipPull) * kStep;
     const Item& it = table_.items[size_t(c.item)];
     if (it.type == ItemType::Bumper) {
         if (kicked) emit(Event::Hit, c.item, ball.id);

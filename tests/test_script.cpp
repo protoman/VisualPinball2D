@@ -186,7 +186,41 @@ Sub Ultra_Start
   Set ultra = CreateObject("UltraDMD.DMDObject")
   ultra.Init
   ultra.DisplayScoreboard 1, 1, 500, 0, 0, 0, "BALL 1", ""
-  ultra.DisplayScene00 "", "JACKPOT", 15, 0, "100", 15, 0, 0, 50, 0
+  ultra.DisplayScene00 "", "JACKPOT", 15, "100", 15, 14, 50, 14
+End Sub
+Sub Everything
+  Dim g, l, f, i, a, m, id
+  Set g = flex.NewGroup("g")
+  flex.Stage.AddActor g
+  Set f = flex.NewFont("f5by7", 255, 0, 1)
+  Set l = flex.NewLabel("l", f, "HELLO")
+  g.AddActor l
+  g.Clip = True : g.ClearBackground = True : g.FillParent = False : g.SetSize 64, 16
+  l.Alignment = 4 : l.AutoPack = True : l.Pack : l.Name = "l2"
+  i = l.PrefWidth + l.PrefHeight + g.ChildCount
+  If Not g.HasChild("l2") Then Err.Raise 5
+  Set i = flex.NewImage("i", "none.png")
+  i.Scaling = 0 : i.Alignment = 2 : i.Paused = True : i.PlaySpeed = 2 : i.Seek 1 : a = i.Length
+  Set a = g.ActionFactory
+  Set m = a.MoveTo(3, 4, 0.01) : m.Ease = 5
+  l.AddAction a.Delayed(0.01, m)
+  i.AddAction a.AddTo(g)
+  i.AddAction a.Seek(0)
+  l.ClearActions : l.Remove
+  flex.LockRenderThread : flex.UnlockRenderThread
+  flex.RenderMode = 2 : flex.ProjectFolder = "./x" : flex.Clear = True : id = flex.Version + flex.RuntimeVersion
+  Dim u : Set u = flex.NewUltraDMD()
+  u.LoadSetup : u.SetProjectFolder "x" : u.SetVideoStretchMode 2
+  u.SetVisibleVirtualDMD False : u.SetFlipY False : id = u.GetBuildNumber()
+  id = u.RegisterVideo(0, True, "a.gif") : id = u.CreateAnimationFromImages(10, True, "a.png,b.png")
+  u.DisplayScene00ExWithId "one", False, id, "A", 15, -1, "B", 15, -1, 0, 100, 2
+  u.ModifyScene00Ex "one", "C", "D", 200 : u.ModifyScene00 "one", "E", "F"
+  u.CancelRenderingWithId "one"
+  u.DisplayScene01 "two", "", "T", 15, 5, 6, 100, 9
+  u.ScrollingCredits "", "a|b|c", 15, 14, 100, 14
+  u.DisplayVersionInfo
+  u.DisplayText "Z", 15, -1
+  u.SetScoreboardBackgroundImage "", 15, 4
 End Sub
 )vbs";
         Game g(d);
@@ -199,10 +233,13 @@ End Sub
         CHECK(word.x == 20 && word.y == 8 && !word.visible);
         g.evaluate("Ultra_Start()");
         screen = g.screen();
-        CHECK(screen && screen->stage.children.size() == 2 && screen->stage.children[0]->text == "JACKPOT");
+        const auto shown = [&g] { return g.screen()->stage.children.at(0)->children; };
+        CHECK(screen && shown().size() == 2 && shown()[0]->text == "JACKPOT");
         for (int i = 0; i < 100; ++i) g.step();
-        CHECK(g.screen()->stage.children.size() == 2 && g.screen()->stage.children[0]->text == "500");
+        CHECK(shown().size() == 2 && shown()[0]->text == "500");
         CHECK(g.evaluate("ultra.IsRendering()") == 0);
+        g.evaluate("Everything()");
+        for (int i = 0; i < 6000; ++i) g.step();
         CHECK(g.scriptErrors() == 0);
     }
     {  // tables without a game of their own get three balls and a score

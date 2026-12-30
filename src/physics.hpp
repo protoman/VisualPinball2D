@@ -90,6 +90,7 @@ public:
     // Speed in VP units per 10 ms; incline, in radians, throws it upwards.
     void kick(int item, float degrees, float speed, float incline = 0);
     int ballCount(int item) const;
+    void moveFlipper(int item, Vec2 center);
     void nudge(float degrees, float force);
     void setDropped(int item, bool dropped);
     void setEnabled(int item, bool enabled) { disabled_[size_t(item)] = !enabled; }  // kickers

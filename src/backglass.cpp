@@ -131,6 +131,29 @@ bool loadBackglass(const std::string& path, Backglass& out) {
             a.interval = std::clamp(e.number("Interval"), 10, 10000);
             a.loops = std::max(0, e.number("Loops"));
             a.autostart = e.number("StartAnimationAtBackglassStartup") != 0;
+            a.stops = e.number("AnimationStopBehaviour");
+            if (e.get("AnimationStopBehaviour").empty() && e.get("RunAnimationTilEnd") == "1") a.stops = 2;
+            a.random = e.get("RandomStart") == "1";
+            a.dark = e.number("LightsStateAtAnimationStart") == 3 || e.get("AllLightsOffAtAnimationStart") == "1";
+            // Triggers, by commas: a number with L, S, G or GI before it for
+            // lamp, solenoid or lighting string, and I before that to invert.
+            std::stringstream joins(e.get("IDJoin"));
+            for (std::string one; std::getline(joins, one, ',') && a.joins.size() < 100;) {
+                Backglass::Animation::Join join;
+                size_t at = 0;
+                const auto letter = [&](char c) {
+                    if (at >= one.size() || std::toupper(static_cast<unsigned char>(one[at])) != c) return false;
+                    ++at;
+                    return true;
+                };
+                while (at < one.size() && one[at] == ' ') ++at;
+                join.inverted = letter('I');
+                if (letter('S')) join.type = 2;
+                else if (letter('G')) join.type = 3, letter('I');
+                else letter('L');
+                if (at < one.size()) join.id = std::atoi(one.c_str() + at);
+                if (join.id > 0) a.joins.push_back(join);
+            }
             if (out.animations.size() < 100) out.animations.push_back(std::move(a));
         } else if (e.name == "AnimationStep") {
             if (out.animations.empty() || out.animations.back().steps.size() >= 1000) continue;
@@ -181,11 +204,98 @@ bool loadBackglass(const std::string& path, Backglass& out) {
     return !out.image.empty();
 }
 
-std::map<int, bool> animationAt(const Backglass::Animation& a, long ms) {
-    // In order: a step's "on" lamps and its wait, then its "off" lamps and wait.
+namespace {
+// How many intervals one round of an animation takes.
+long roundOf(const Backglass::Animation& a) {
     long whole = 0;
     for (const auto& step : a.steps)
         whole += (step.on.empty() ? 0 : std::max(1, step.waitOn)) + (step.off.empty() ? 0 : std::max(1, step.waitOff));
+    return whole;
+}
+}  // namespace
+
+std::map<int, bool> AnimationPlayer::update(const BackglassState& state, uint32_t now, bool& dark) {
+    const auto play = [&](size_t i) {
+        running_[i].playing = true, running_[i].since = now, running_[i].stopRound = -1;
+    };
+    // Whether a trigger is on: from the game ROM, or a number the script sets.
+    const auto on = [&](int type, int id) {
+        const auto told = state.data.find(id);
+        bool value = told != state.data.end() && told->second != 0;
+        if (rom::running()) {
+            if (type == 1) value = value || rom::lamp(id) != 0;
+            else if (type == 2) value = value || rom::solenoid(id) != 0;
+            else value = value || rom::gi(id - 1) > 4;
+        }
+        return value;
+    };
+    std::map<std::pair<int, int>, bool> seen;
+    for (size_t i = 0; i < glass_.animations.size(); ++i) {
+        const auto& a = glass_.animations[i];
+        Running& run = running_[i];
+        if (!run.begun && a.autostart) play(i);
+        run.begun = true;
+        const auto started = state.animations.find(a.name);
+        const unsigned start = started != state.animations.end() ? started->second : 0;
+        if (start != run.start) {
+            if (start) play(i);
+            else run.playing = false;
+            run.start = start;
+        }
+        for (const auto& join : a.joins) seen.emplace(std::make_pair(join.type, join.id), on(join.type, join.id));
+    }
+    for (const auto& [trigger, value] : seen) {
+        const bool before = triggers_[trigger];
+        if (before == value) continue;
+        triggers_[trigger] = value;
+        std::vector<size_t> choice;  // those to pick one of
+        bool busy = false;
+        for (size_t i = 0; i < glass_.animations.size(); ++i) {
+            const auto& a = glass_.animations[i];
+            for (const auto& join : a.joins) {
+                if (join.type != trigger.first || join.id != trigger.second) continue;
+                if (a.random) {
+                    choice.push_back(i);
+                    busy = busy || running_[i].playing;
+                } else if (value != join.inverted) {
+                    if (!running_[i].playing) play(i);
+                } else if (a.stops <= 1) {
+                    running_[i].playing = false;
+                } else if (running_[i].playing && roundOf(a) > 0) {
+                    running_[i].stopRound = long(now - running_[i].since) / a.interval / roundOf(a);
+                }
+            }
+        }
+        if (choice.empty()) continue;
+        if (value && !busy) {
+            size_t next = choice[now % choice.size()];
+            if (int(next) == picked_) next = choice[(now + 1) % choice.size()];
+            picked_ = int(next);
+            play(next);
+        } else if (!value && picked_ >= 0) {
+            running_[size_t(picked_)].playing = false;
+        }
+    }
+    std::map<int, bool> held;
+    dark = false;
+    for (size_t i = 0; i < glass_.animations.size(); ++i) {
+        const auto& a = glass_.animations[i];
+        Running& run = running_[i];
+        if (!run.playing) continue;
+        const long whole = roundOf(a), at = long(now - run.since) / a.interval;
+        if (whole <= 0 || (a.loops > 0 && at >= whole * a.loops) || (run.stopRound >= 0 && at / whole > run.stopRound)) {
+            run.playing = false;
+            continue;
+        }
+        dark = dark || a.dark;
+        for (const auto& [bulb, lit] : animationAt(a, long(now - run.since))) held[bulb] = lit;
+    }
+    return held;
+}
+
+std::map<int, bool> animationAt(const Backglass::Animation& a, long ms) {
+    // In order: a step's "on" lamps and its wait, then its "off" lamps and wait.
+    const long whole = roundOf(a);
     std::map<int, bool> held;
     if (whole <= 0 || ms < 0) return held;
     long at = ms / a.interval;
@@ -225,7 +335,8 @@ bool backglassLit(const Backglass::Lamp& lamp, const BackglassState& state) {
     return (v != 0) != lamp.inverted;
 }
 
-BackglassView::BackglassView(SDL_Renderer* renderer, const Backglass& glass) : renderer_(renderer), glass_(glass) {
+BackglassView::BackglassView(SDL_Renderer* renderer, const Backglass& glass)
+    : renderer_(renderer), glass_(glass), animations_(glass) {
     SDL_Surface* art = IMG_Load_RW(SDL_RWFromConstMem(glass.image.data(), int(glass.image.size())), 1);
     if (!art) return;
     width_ = art->w;
@@ -276,23 +387,12 @@ void BackglassView::draw(const BackglassState& state, const SDL_FRect& area) {
     };
     const SDL_FRect whole = place(0, 0, float(width_), float(height_));
     SDL_RenderCopyF(renderer_, picture_, nullptr, &whole);
-    std::map<int, bool> held;  // by animations
-    const uint32_t now = SDL_GetTicks();
-    for (const auto& a : glass_.animations) {
-        const auto started = state.animations.find(a.name);
-        const unsigned start = started != state.animations.end() ? started->second : 0;
-        if (!start && !a.autostart) {
-            running_.erase(a.name);
-            continue;
-        }
-        auto& run = running_.try_emplace(a.name, Running{start, now}).first->second;
-        if (run.start != start) run = {start, now};
-        for (const auto& [bulb, on] : animationAt(a, long(now - run.since))) held[bulb] = on;
-    }
+    bool dark = false;
+    const std::map<int, bool> held = animations_.update(state, SDL_GetTicks(), dark);
     for (size_t i = 0; i < glass_.lamps.size(); ++i) {
         const auto& lamp = glass_.lamps[i];
         const auto animated = held.find(lamp.bulb);
-        if (!lamps_[i] || !(animated != held.end() ? animated->second : backglassLit(lamp, state))) continue;
+        if (!lamps_[i] || !(animated != held.end() ? animated->second : !dark && backglassLit(lamp, state))) continue;
         const SDL_FRect to = place(float(lamp.x), float(lamp.y), float(lamp.width), float(lamp.height));
         SDL_RenderCopyF(renderer_, lamps_[i], nullptr, &to);
     }

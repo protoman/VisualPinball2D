@@ -43,12 +43,13 @@ PinMAME has its own licence; parts of it do not allow selling.
 
 A table's backglass is its `.directb2s` file, named like the table, beside it or
 in a `backglass/` folder next to `tables/`. It is shown to the right of the
-table where there is room, with its lamps and score reels; `B` hides it. Video
+table where there is room, with its lamps, score reels and animations; `B` hides
+it. Video
 clips a table plays on its own display are looked for in the same two places,
 under the names the script gives (such as `huntrx_lcd_clips/`).
 
-Displays a script drives through FlexDMD are drawn in place of the score bar,
-in lettering of our own. Many tables have theirs switched off by default.
+Displays a script drives through FlexDMD or UltraDMD are drawn in place of the
+score bar, in lettering of our own. Many tables have theirs switched off by default.
 
 The menu's `DISPLAY: AT SIDE` moves the score or dot display above the backglass,
 so the table gets the whole height; this suits wide screens. `TATE` turns the
@@ -120,5 +121,6 @@ Any other table gets three balls and points for what the ball hits.
 - [x] B2S backglasses: artwork, lamps and score reels
 - [x] FlexDMD: segment displays, and stages of boxes, text and video clips
 - [x] Display beside the table, and tate mode
-- [ ] Surface scatter, UltraDMD, FlexDMD animations, backglass animations
+- [x] Surface scatter, UltraDMD, FlexDMD animations and effects
+- [x] Backglass animations, started by the script, lamps or solenoids
 - [ ] Recalbox / Pi 3 (32-bit ARM) build

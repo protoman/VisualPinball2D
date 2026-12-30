@@ -56,6 +56,8 @@ struct Flash {
     uint32_t color = 0;
     Vec2 shift{};    // how far the script has moved it
     float lift = 0;  // and raised it
+    float turn = 0;    // degrees it has turned it
+    float squash = 1;  // and how much shorter tipping it makes it look
 };
 
 class Game {
@@ -97,6 +99,8 @@ public:
     float swing(int item) const;       // degrees, of a gate or spinner
     Look look(int item) const;         // how the script has faded or lit a part
     Flash flash(int item) const;       // of a flasher
+    Vec2 shift(int item) const;        // how far the script has moved a lamp
+    float struck(int item) const;      // how much of a hit bumper's shake is left, 1 to 0
     // How often the script has moved a model, and the item as it now stands.
     unsigned moves(int item) const;
     void pose(Item& item, int index) const;
@@ -134,6 +138,8 @@ private:
     std::string status_, played_;  // score line of a GLF table, now and last in play
     // With no script, lamps are lit by us: see lit().
     int clock_ = 0;                  // ms
+    int time_ = 0;                   // ms since the start, with or without a script
+    std::map<int, int> struck_;      // bumpers, and when they were last hit
     std::vector<int> flashUntil_;    // per item
     struct Hole { int since = 0, kicks = 0; };
     std::map<int, Hole> caught_;     // by item, in practice mode

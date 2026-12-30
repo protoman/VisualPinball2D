@@ -46,6 +46,8 @@ private:
     int dotsWide_ = 0, dotsHigh_ = 0;
     unsigned dotsFrame_ = 0;
     float barHeight(int height) const;
+    void shake(const Game& game, const SDL_FRect& area);
+    void cover(const Game& game, const Ball& ball);
     void dotMatrix(float width, float height);
     float tableHeight() const;  // as drawn, in table units
     void follow(const Physics& physics, float seen);
@@ -58,6 +60,8 @@ private:
     void item(const Item& it);
     void radial(Vec2 centre, const std::vector<Vec2>& rim, SDL_Color inner, SDL_Color outer);
     void light(Game& game, const SDL_FRect& area);
+    void glows(Game& game, bool high);
+    bool raised(const Item& item) const;
     void rod(float x, float top, float bottom, float half, SDL_Color base);
     void drawPlunger(const Physics& physics, Uint8 alpha, float held);
     void disc(Vec2 c, float r, SDL_Color color);
@@ -95,7 +99,7 @@ private:
     std::vector<Drawn> drawn_;
     std::vector<bool> shaped_;        // parts that have artwork
     std::vector<Shape> flashes_;
-    void flash(const Game& game);
+    void flash(const Game& game, bool high);  // those below the covers, or above
     std::map<int, float> swings_;     // the angle each gate is drawn at
     std::vector<SDL_FRect> stale_;    // patches to paint again
     float super_ = 1;                 // of the cached layers over the screen
@@ -103,6 +107,8 @@ private:
     std::map<std::string, int> wanted_;  // the size to load a picture at
     std::map<std::string, SDL_Texture*> textures_;
     SDL_Texture* layers_[2] = {nullptr, nullptr};  // fixed artwork below and above the ball
+    SDL_Texture* patch_ = nullptr;  // what goes back over a ball
+    int patchSide_ = 0;
     int layerWidth_ = 0, layerHeight_ = 0;
     float scale_ = 1, offsetX_ = 0, offsetY_ = 0;
     float zoom_ = 1;

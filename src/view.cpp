@@ -146,6 +146,7 @@ SDL_Texture* View::texture(const std::string& name, bool sharp) {
 View::~View() {
     SDL_DestroyTexture(lightMap_);
     SDL_DestroyTexture(chrome_);
+    SDL_DestroyTexture(patch_);
     for (auto& [name, texture] : textures_)
         if (texture) SDL_DestroyTexture(texture);
     for (SDL_Texture* layer : layers_)
@@ -338,10 +339,10 @@ void View::follow(const Game& game) {
 }
 
 // Light the flashers throw, added over the finished picture.
-void View::flash(const Game& game) {
+void View::flash(const Game& game, bool high) {
     for (const Shape& shape : flashes_) {
         const Flash f = game.flash(shape.source);
-        if (f.strength < 0.02f) continue;
+        if (f.strength < 0.02f || (shape.z + f.lift >= 2 * Physics::kBallRadius) != high) continue;
         Shape lit = shape;
         const std::string& image = drawn_[size_t(shape.source)].image;
         if (game.changed(shape.source) && !image.empty() && texture(image)) lit.image = image;
@@ -356,6 +357,14 @@ void View::flash(const Game& game) {
         if (picture) SDL_GetTextureBlendMode(picture, &before), SDL_SetTextureBlendMode(picture, SDL_BLENDMODE_ADD);
         else SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_ADD);
         lit.box.w = -1;  // measured where it was
+        if (f.turn != 0 || f.squash != 1) {
+            const Vec2 c = table_.items[size_t(shape.source)].center;
+            const float cs = std::cos(f.turn * kDegrees), sn = std::sin(f.turn * kDegrees);
+            for (SDL_Vertex& p : lit.vertices) {
+                const float x = p.position.x - c.x, y = (p.position.y - c.y) * f.squash;
+                p.position = {c.x + x * cs - y * sn, c.y + x * sn + y * cs};
+            }
+        }
         for (SDL_Vertex& p : lit.vertices) p.position.x += f.shift.x, p.position.y += f.shift.y;
         lit.height += f.lift;
         for (float& h : lit.heights) h += f.lift;
@@ -363,6 +372,89 @@ void View::flash(const Game& game) {
         if (picture) SDL_SetTextureBlendMode(picture, before);
         else SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     }
+}
+
+// Draws again, over a ball, the artwork that is above it where it is: wire
+// rails, ramps, plastics and the apron, but not what it is rolling on.
+void View::cover(const Game& game, const Ball& ball) {
+    constexpr float kR = Physics::kBallRadius;
+    const SDL_FPoint c = map(ball.pos, ball.z + kR);
+    const float r = kR * scale_ + 1;
+    // Drawn apart, at twice the size, and then laid over the ball as a disc, so
+    // that nothing around the ball is painted twice.
+    const int side = int(std::ceil(4 * r)) + 2;
+    if (!patch_ || side != patchSide_) {
+        SDL_DestroyTexture(patch_);
+        patch_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, side, side);
+        if (!patch_) return;
+        // Drawing onto transparency leaves premultiplied colour.
+        const SDL_BlendMode premultiplied = SDL_ComposeCustomBlendMode(
+            SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
+            SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
+        if (SDL_SetTextureBlendMode(patch_, premultiplied) != 0) SDL_SetTextureBlendMode(patch_, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(patch_, SDL_ScaleModeLinear);
+        patchSide_ = side;
+    }
+    const float above = ball.z + 1.2f * kR;
+    // As dim as the room has made the rest of the picture.
+    const int dim = !lighting_ ? 255 : baked_ ? 235 : 188;
+    // Shapes are bounded where they are drawn in the layers, so the ball is too.
+    const float x = (c.x - offsetX_) / scale_, y = (c.y - offsetY_) / scale_, reach = r / scale_;
+    const float scale = scale_, offsetX = offsetX_, offsetY = offsetY_;
+    const SDL_FPoint corner{c.x - side / 4.f, c.y - side / 4.f};
+    bool drawn = false;
+    // The layer the ball passes under goes on top, as in the picture itself.
+    for (int layer = 0; layer < 2; ++layer)
+    for (const Shape& shape : scene_) {
+        if (shape.item >= 0 || shape.flipper >= 0 || shape.aboveBall != (layer == 1) || !cached(game, shape)) continue;
+        const SDL_FRect b = bounds(shape);
+        if (b.x > x + reach || b.x + b.w < x - reach || b.y > y + reach || b.y + b.h < y - reach) continue;
+        // Only the triangles by the ball, and of those the ones above it: a big
+        // model is mostly elsewhere, and this is done every frame.
+        Shape over = within(shape, {x - reach, y - reach, 2 * reach, 2 * reach});
+        const auto height = [&](int i) { return over.heights.empty() ? over.height : over.heights[size_t(i)]; };
+        size_t kept = 0;
+        for (size_t i = 0; i + 2 < over.indices.size(); i += 3)
+            if (height(over.indices[i]) + height(over.indices[i + 1]) + height(over.indices[i + 2]) > 3 * above)
+                for (size_t k = 0; k < 3; ++k) over.indices[kept++] = over.indices[i + k];
+        over.indices.resize(kept);
+        if (over.indices.empty()) continue;
+        const Drawn* d = shape.source < 0 ? nullptr : &drawn_[size_t(shape.source)];
+        const uint32_t tint = d ? d->color : 0xffffff;
+        for (SDL_Vertex& p : over.vertices) {
+            p.color.r = Uint8(p.color.r * int(tint & 255) / 255 * dim / 255);
+            p.color.g = Uint8(p.color.g * int((tint >> 8) & 255) / 255 * dim / 255);
+            p.color.b = Uint8(p.color.b * int((tint >> 16) & 255) / 255 * dim / 255);
+            if (d && d->opacity >= 0) p.color.a = Uint8(d->opacity * 255 / 8);
+        }
+        const bool swapped = d && d->image != lowered(table_.items[size_t(shape.source)].image);
+        if (!drawn) {
+            if (SDL_SetRenderTarget(renderer_, patch_) != 0) break;
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 0);
+            SDL_RenderClear(renderer_);
+            drawn = true;
+        }
+        scale_ = scale * 2;
+        offsetX_ = (offsetX - corner.x) * 2;
+        offsetY_ = (offsetY - corner.y) * 2;
+        render(over, false, 0, {}, swapped ? &d->image : nullptr);
+        scale_ = scale, offsetX_ = offsetX, offsetY_ = offsetY;
+    }
+    if (!drawn) return;
+    SDL_SetRenderTarget(renderer_, screen::canvas());
+    constexpr int kPoints = 24;
+    std::vector<SDL_Vertex> disc;
+    std::vector<int> fan;
+    const auto put = [&](float dx, float dy) {
+        disc.push_back({{c.x + dx, c.y + dy},
+                        {255, 255, 255, 255},
+                        {(c.x + dx - corner.x) * 2 / side, (c.y + dy - corner.y) * 2 / side}});
+    };
+    put(0, 0);
+    for (int k = 0; k <= kPoints; ++k)
+        put(r * std::cos(6.2831853f * float(k) / kPoints), r * std::sin(6.2831853f * float(k) / kPoints));
+    for (int k = 1; k <= kPoints; ++k) fan.insert(fan.end(), {0, k, k + 1});
+    SDL_RenderGeometry(renderer_, patch_, disc.data(), int(disc.size()), fan.data(), int(fan.size()));
 }
 
 // Draws a layer's artwork, or the part of it within a patch, onto the current
@@ -845,40 +937,92 @@ void View::light(Game& game, const SDL_FRect& area) {
         const float reach = baked_ ? std::clamp(it->radius * 0.5f, 25.f, 45.f) : std::max(it->radius, 40.f);
         const float strength = 255 * std::clamp(it->intensity / 12, 0.35f, 0.9f) * (baked_ ? 0.5f : 1.f) *
                                game.brightness(i);
-        radial(it->center, circle(it->center, reach), lampColor(full, strength), lampColor(edge, strength));
+        const Vec2 moved = game.shift(i), at{it->center.x + moved.x, it->center.y + moved.y};
+        radial(at, circle(at, reach), lampColor(full, strength), lampColor(edge, strength));
     }
     SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = x;
     offsetY_ = y;
     SDL_RenderCopyF(renderer_, lightMap_, nullptr, &area);
+}
 
+// Whether a lamp sits up on a plastic or a raised playfield, over the covers.
+bool View::raised(const Item& it) const {
+    if (it.surface.empty()) return false;
+    return std::any_of(table_.items.begin(), table_.items.end(), [&](const Item& other) {
+        return other.type == ItemType::Wall && other.name == it.surface && other.heightTop >= 2 * Physics::kBallRadius;
+    });
+}
+
+// The glow of the lit lamps: those at playfield height before the covers are
+// drawn, so that they are hidden by them, and the raised ones after.
+void View::glows(Game& game, bool high) {
+    const auto circle = [](Vec2 c, float r) {
+        std::vector<Vec2> rim;
+        for (int i = 0; i < 20; ++i) rim.push_back({c.x + r * std::cos(i * 0.314159f), c.y + r * std::sin(i * 0.314159f)});
+        return rim;
+    };
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_ADD);
     std::vector<Vec2> glowing;
-    for (const int i : lit) {
+    for (int i = 0; i < int(table_.items.size()); ++i) {
         const Item* it = &table_.items[size_t(i)];
+        if (it->type != ItemType::Light || !game.lit(i) || raised(*it) != high) continue;
         const uint32_t full = game.lampColor(i, true), edge = game.lampColor(i, false);
+        const Vec2 moved = game.shift(i), at{it->center.x + moved.x, it->center.y + moved.y};
         // Tables stack several lamps on one spot; glows added up would burn it white.
         if (std::any_of(glowing.begin(), glowing.end(), [&](Vec2 c) {
-                return std::hypot(c.x - it->center.x, c.y - it->center.y) < 15;
+                return std::hypot(c.x - at.x, c.y - at.y) < 15;
             }))
             continue;
-        glowing.push_back(it->center);
+        glowing.push_back(at);
         // The lamp's own shape, such as an arrow or a circle set in the playfield.
         std::vector<Vec2> shape = spline(it->points, true);
         if (shape.size() > 3) shape.pop_back();
+        for (Vec2& p : shape) p = {p.x + moved.x, p.y + moved.y};
         float size = 1;
-        for (const Vec2& p : shape) size = std::max(size, std::hypot(p.x - it->center.x, p.y - it->center.y));
+        for (const Vec2& p : shape) size = std::max(size, std::hypot(p.x - at.x, p.y - at.y));
         const float level = game.brightness(i);
         // Large outlines only say where the light falls, which the light map
         // covers already; drawn themselves they would show as streaks.
         // Baked inserts are drawn dark, so a lit one is filled with its colour.
-        if (baked_ && size < 90) radial(it->center, shape, lampColor(edge, 255 * level), lampColor(edge, 230 * level));
-        else if (baked_) radial(it->center, circle(it->center, 14), lampColor(edge, 90 * level), lampColor(edge, 90 * level));
-        else if (size < 90) radial(it->center, shape, lampColor(full, 130 * level), lampColor(edge, 140 * level));
-        if (it->bulb && !baked_) radial(it->center, circle(it->center, 30), lampColor(edge, 45 * level), lampColor(edge, 45 * level));
+        if (baked_ && size < 90) radial(at, shape, lampColor(edge, 255 * level), lampColor(edge, 230 * level));
+        else if (baked_) radial(at, circle(at, 14), lampColor(edge, 90 * level), lampColor(edge, 90 * level));
+        else if (size < 90) radial(at, shape, lampColor(full, 130 * level), lampColor(edge, 140 * level));
+        if (it->bulb && !baked_) radial(at, circle(at, 30), lampColor(edge, 45 * level), lampColor(edge, 45 * level));
     }
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+}
+
+// A struck pop bumper shakes: its own picture, copied from the layers it is
+// drawn in, jumps about for a moment.
+void View::shake(const Game& game, const SDL_FRect& area) {
+    constexpr int kPoints = 24;
+    for (int i = 0; i < int(table_.items.size()); ++i) {
+        const Item& it = table_.items[size_t(i)];
+        if (it.type != ItemType::Bumper) continue;
+        const float left = game.struck(i);
+        if (left <= 0) continue;
+        const float by = std::sin(left * 18.85f) * left * 9 * scale_;  // three quick swings
+        const SDL_FPoint c = map(it.center, 45);
+        const float r = it.radius * 1.3f * scale_;
+        std::vector<SDL_Vertex> disc;
+        std::vector<int> fan;
+        const auto put = [&](float dx, float dy) {
+            disc.push_back({{c.x + dx * 1.04f + by, c.y + dy * 1.04f - by * 0.5f},
+                            {255, 255, 255, 255},
+                            {(c.x + dx - area.x) / area.w, (c.y + dy - area.y) / area.h}});
+        };
+        put(0, 0);
+        for (int k = 0; k <= kPoints; ++k) {
+            const float a = 6.2831853f * float(k) / kPoints;
+            put(r * std::cos(a), r * std::sin(a));
+        }
+        for (int k = 1; k <= kPoints; ++k) fan.insert(fan.end(), {0, k, k + 1});
+        for (SDL_Texture* layer : layers_)
+            if (layer)
+                SDL_RenderGeometry(renderer_, layer, disc.data(), int(disc.size()), fan.data(), int(fan.size()));
+    }
 }
 
 float View::barHeight(int height) const {
@@ -1044,8 +1188,17 @@ void View::draw(Game& game, bool outlines) {
         if (shape.item >= 0 && !physics.dropped(shape.item) && game.visible(shape.source)) render(shape, true);
     for (const Shape& shape : scene_) {
         if (shape.flipper < 0 || !game.visible(shape.source)) continue;
-        for (const Flipper& f : physics.flippers())
-            if (f.item == shape.flipper) render(shape, false, f.angle - f.rest, f.center);
+        for (const Flipper& f : physics.flippers()) {
+            if (f.item != shape.flipper) continue;
+            const Vec2 home = table_.items[size_t(f.item)].center, moved{f.center.x - home.x, f.center.y - home.y};
+            if (moved.x == 0 && moved.y == 0) {
+                render(shape, false, f.angle - f.rest, f.center);
+                continue;
+            }
+            Shape there = shape;
+            for (SDL_Vertex& p : there.vertices) p.position.x += moved.x, p.position.y += moved.y;
+            render(there, false, f.angle - f.rest, f.center);
+        }
     }
 
     for (const Flipper& f : physics.flippers()) {
@@ -1094,19 +1247,34 @@ void View::draw(Game& game, bool outlines) {
     };
     constexpr float kRaised = 40;  // above this the ball is over the raised artwork
     for (const Ball& ball : physics.balls())
-        if (ball.z < kRaised && !stored(ball)) drawShadow(ball), drawBall(ball, 255);
+        if (ball.z < kRaised && !stored(ball)) drawShadow(ball);
+    if (lighting_) glows(game, false);
+    flash(game, false);
     if (layers_[1]) SDL_RenderCopyF(renderer_, layers_[1], nullptr, &area);
-    // The plunger shows through the apron or cover over it, as the ball does.
+    shake(game, area);
+    // The plunger shows through the apron or cover over it.
     if (physics.plungerVisible()) drawPlunger(physics, 120, game.launchPull());
-    if (lighting_) light(game, area);
-    // The ball is drawn again over covers and lighting, so that it is always
-    // solid steel; only under a ramp is it seen through.
-    for (const Ball& ball : physics.balls()) {
-        if (stored(ball)) continue;
-        if (ball.z >= kRaised) drawShadow(ball);
-        drawBall(ball, physics.underRamp(ball) ? 170 : 255);
+    if (lighting_) {
+        light(game, area);
+        glows(game, true);
     }
-    flash(game);
+    // Lowest first. Each is drawn over the lit picture, to stay solid steel, and
+    // then what is higher than it goes back over it.
+    std::vector<const Ball*> order;
+    for (const Ball& ball : physics.balls())
+        if (!stored(ball)) order.push_back(&ball);
+    std::sort(order.begin(), order.end(), [](const Ball* a, const Ball* b) { return a->z < b->z; });
+    for (const Ball* ball : order) {
+        if (ball->z >= kRaised) drawShadow(*ball);
+        drawBall(*ball, 255);
+        // Waiting on the plunger it is in the open, though the apron's art,
+        // standing higher, reaches across it from above.
+        const Vec2 rod = physics.plungerDrawn(0);
+        // Only where it rests, or is pulled back: further up, wires do cross over.
+        const bool waiting = ball->z < 20 && std::fabs(ball->pos.x - rod.x) < 30 && ball->pos.y > rod.y - 60;
+        if (!waiting) cover(game, *ball);
+    }
+    flash(game, true);
     if (outlines)
         for (int i = 0; i < int(table_.items.size()); ++i)
             if (!physics.dropped(i)) item(table_.items[size_t(i)]);

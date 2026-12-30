@@ -476,13 +476,16 @@ Object* newFlexDevice();
 // FlexActor for the window to draw. Everything here lasts until the next game.
 // An animation a script builds for an actor, and one going on. Times are in ms.
 struct FlexAction {
-    enum class Kind { Wait, Show, Move, Blink, Sequence, Parallel, Repeat, AddChild, RemoveChild, Remove };
+    enum class Kind { Wait, Show, Move, Blink, Sequence, Parallel, Repeat, AddChild, RemoveChild, Remove, AddTo, Seek };
     Object object;
     Kind kind = Kind::Wait;
     float x = 0, y = 0;
     long ms = 0, hidden = 0;
     bool show = true;
     int times = -1;  // below 0: for ever
+    int ease = 0;    // the shape of a move
+    float position = 0;
+    FlexActor* parent = nullptr;
     const FlexActor* child = nullptr;
     std::vector<const FlexAction*> parts;
 };
@@ -506,12 +509,20 @@ struct UltraScene {
     std::string background, top, bottom;
     int topBright = 15, bottomBright = 15;
     long ms = 0;
+    std::string id;
+    int topEdge = -1, bottomEdge = -1;  // brightness of an outline; below 0, none
+    int in = 14, out = 14;              // how it comes and goes: see ultraMove
+    std::vector<std::string> credits;   // lines rolling up the display
 };
 struct FlexDevice;
 struct Ultra {
     Object object;
     FlexDevice* device = nullptr;
-    FlexActor back, lines[8];
+    FlexActor back, lines[8], scene;
+    std::vector<FlexActor> roll;
+    std::map<std::string, std::pair<std::vector<std::string>, int>> videos;  // by number: pictures, ms each
+    std::map<std::string, bool> loops;
+    int selected = 15, unselected = 6, stretch = 4;
     std::deque<UltraScene> queue;
     long shown = 0;  // ms the front scene has been up
     UltraScene board;
@@ -572,6 +583,39 @@ void flexRestart(FlexRun& run) {
     for (FlexRun& part : run.parts) flexRestart(part);
 }
 
+// The shape of a move, from 0 to 1: straight, or one of ten curves, each easing
+// in, out or both.
+float flexEase(int ease, float k) {
+    if (ease <= 0 || ease > 30) return k;
+    const int curve = (ease - 1) / 3, way = (ease - 1) % 3;
+    const auto in = [curve](float t) {
+        constexpr float kPi = 3.14159265f;
+        switch (curve) {
+            case 0: return t <= 0 || t >= 1 ? t : -std::pow(2.f, 10 * t - 10) * std::sin((t * 10 - 10.75f) * 2 * kPi / 3);
+            case 1: return t * t;
+            case 2: return t * t * t;
+            case 3: return t * t * t * t;
+            case 4: return t * t * t * t * t;
+            case 5: return 1 - std::cos(t * kPi / 2);
+            case 6: {  // bounce
+                float u = 1 - t;
+                const float n = 7.5625f, d = 2.75f;
+                if (u < 1 / d) u = n * u * u;
+                else if (u < 2 / d) u -= 1.5f / d, u = n * u * u + 0.75f;
+                else if (u < 2.5f / d) u -= 2.25f / d, u = n * u * u + 0.9375f;
+                else u -= 2.625f / d, u = n * u * u + 0.984375f;
+                return 1 - u;
+            }
+            case 7: return 1 - std::sqrt(std::max(0.f, 1 - t * t));
+            case 8: return t <= 0 ? 0.f : std::pow(2.f, 10 * t - 10);
+            default: return 2.70158f * t * t * t - 1.70158f * t * t;  // back
+        }
+    };
+    if (way == 0) return in(k);
+    if (way == 1) return 1 - in(1 - k);
+    return k < 0.5f ? in(2 * k) / 2 : 1 - in(2 - 2 * k) / 2;
+}
+
 // One millisecond of an animation; true when it is over.
 bool flexAdvance(FlexRun& run, FlexActor& actor) {
     using Kind = FlexAction::Kind;
@@ -582,7 +626,8 @@ bool flexAdvance(FlexRun& run, FlexActor& actor) {
         case Kind::Move: {
             if (run.t == 0) run.fromX = actor.x, run.fromY = actor.y;
             const float k = a.ms > 0 ? std::min(1.f, float(++run.t) / float(a.ms)) : 1.f;
-            actor.x = run.fromX + (a.x - run.fromX) * k, actor.y = run.fromY + (a.y - run.fromY) * k;
+            const float e = flexEase(a.ease, k);
+            actor.x = run.fromX + (a.x - run.fromX) * e, actor.y = run.fromY + (a.y - run.fromY) * e;
             return k >= 1;
         }
         case Kind::Blink: {
@@ -620,6 +665,10 @@ bool flexAdvance(FlexRun& run, FlexActor& actor) {
         case Kind::RemoveChild:
             actor.children.erase(std::remove(actor.children.begin(), actor.children.end(), a.child), actor.children.end());
             return true;
+        case Kind::AddTo:
+            if (a.parent && a.parent != &actor && a.parent->children.size() < 500) a.parent->children.push_back(&actor);
+            return true;
+        case Kind::Seek: actor.seek = a.position, ++actor.seeks; return true;
         case Kind::Remove: {
             const auto from = [&actor](FlexActor& parent) {
                 parent.children.erase(std::remove(parent.children.begin(), parent.children.end(), &actor),
@@ -640,48 +689,138 @@ void flexAnimate(FlexThing& t) {
     }
 }
 
+// How long a scene takes to come in or to go, unless it does neither.
+constexpr long kChange = 400;  // ms
+constexpr int kStill = 14;
+
+long ultraTime(const UltraScene& s) {
+    return s.ms + (s.in != kStill ? kChange : 0) + (s.out != kStill ? kChange : 0);
+}
+
+// Puts the scene where it stands, k of the way through coming or going. The
+// numbers are UltraDMD's: fade in and out, zoom in and out, scroll off left
+// and right, on left and right, off up and down, on up and down, the two fades
+// through a fill, and none.
+void ultraMove(FlexActor& a, int how, float k) {
+    k = std::clamp(k, 0.f, 1.f);
+    switch (how) {
+        case 0: case 12: a.fade = k; break;
+        case 1: case 13: a.fade = 1 - k; break;
+        case 2: a.zoom = std::max(0.05f, k); break;
+        case 3: a.zoom = std::max(0.05f, 1 - k); break;
+        case 4: a.x = -128 * k; break;
+        case 5: a.x = 128 * k; break;
+        case 6: a.x = -128 * (1 - k); break;   // comes in from the left
+        case 7: a.x = 128 * (1 - k); break;    // from the right
+        case 8: a.y = -32 * k; break;
+        case 9: a.y = 32 * k; break;
+        case 10: a.y = 32 * (1 - k); break;    // up, from below
+        case 11: a.y = -32 * (1 - k); break;
+        default: break;
+    }
+}
+
+void ultraChange(Ultra& u) {
+    u.scene.x = u.scene.y = 0, u.scene.zoom = u.scene.fade = 1;
+    if (u.queue.empty()) return;
+    const UltraScene& s = u.queue.front();
+    const long in = s.in != kStill ? kChange : 0, out = s.out != kStill ? kChange : 0;
+    if (u.shown < in) ultraMove(u.scene, s.in, float(u.shown) / kChange);
+    else if (out && u.shown > in + s.ms) ultraMove(u.scene, s.out, float(u.shown - in - s.ms) / kChange);
+    for (size_t i = 0; i < s.credits.size() && i < u.roll.size(); ++i)
+        u.roll[i].y = 32 + 8 * float(i) - float(u.shown) * (32 + 8 * float(s.credits.size())) / float(std::max(1L, s.ms));
+}
+
 // Lays out what UltraDMD is to show now.
 void ultraShow(Ultra& u) {
     FlexActor& stage = u.device->screen.stage;
-    stage.children.clear();
-    const auto line = [&](int n, const std::string& text, float x, float y, int align, int bright) {
+    stage.children.assign(1, &u.scene);
+    u.scene.kind = FlexActor::Kind::Group;
+    u.scene.width = 128, u.scene.height = 32;
+    u.scene.children.clear();
+    const auto level = [](int bright) {
+        const int v = 60 + 13 * std::clamp(bright, 0, 15);
+        return uint32_t(v) | uint32_t(v * 5 / 8) << 8;  // amber
+    };
+    const auto line = [&](int n, const std::string& text, float x, float y, int align, int bright, int edge) {
         if (text.empty() || bright < 0) return;
         FlexActor& a = u.lines[n];
         a.kind = FlexActor::Kind::Label;
         a.text = text.substr(0, 40), a.x = x, a.y = y, a.align = align;
-        const int level = 60 + 13 * std::clamp(bright, 0, 15);
-        a.color = uint32_t(level) | uint32_t(level * 5 / 8) << 8;  // amber
-        stage.children.push_back(&a);
+        a.color = level(bright);
+        a.outline = edge < 0 ? 0 : 1, a.borderColor = level(edge);
+        u.scene.children.push_back(&a);
     };
     const UltraScene& s = u.queue.empty() ? u.board : u.queue.front();
     if (!s.background.empty()) {
+        u.back = {};
         u.back.kind = FlexActor::Kind::Video;
         u.back.file = s.background, u.back.width = 128, u.back.height = 32;
-        stage.children.push_back(&u.back);
+        u.back.scaling = u.stretch == 4 ? 4 : 1;
+        u.back.content = u.stretch == 1 ? 1 : u.stretch == 3 ? 7 : 4;  // cropped to the top, middle or bottom
+        u.back.clip = true;
+        // A number stands for something registered earlier.
+        const auto known = u.videos.find(s.background);
+        if (known != u.videos.end()) {
+            u.back.frames = known->second.first, u.back.frameMs = known->second.second;
+            u.back.file = u.back.frames.front(), u.back.loop = u.loops[s.background];
+            if (u.back.frames.size() == 1) u.back.frames.clear();
+        }
+        u.scene.children.push_back(&u.back);
     }
-    if (!u.queue.empty()) {  // alignment 4 is by the middle
-        line(0, s.top, 64, s.bottom.empty() ? 16 : 9, 4, s.topBright);
-        line(1, s.bottom, 64, s.top.empty() ? 16 : 23, 4, s.bottomBright);
+    if (!u.queue.empty() && !s.credits.empty()) {
+        u.roll.assign(s.credits.size(), {});
+        for (size_t i = 0; i < s.credits.size(); ++i) {
+            u.roll[i].kind = FlexActor::Kind::Label;
+            u.roll[i].text = s.credits[i].substr(0, 40), u.roll[i].x = 64, u.roll[i].align = 1;
+            u.roll[i].color = level(s.topBright);
+            u.scene.children.push_back(&u.roll[i]);
+        }
+    } else if (!u.queue.empty()) {  // alignment 4 is by the middle
+        line(0, s.top, 64, s.bottom.empty() ? 16 : 9, 4, s.topBright, s.topEdge);
+        line(1, s.bottom, 64, s.top.empty() ? 16 : 23, 4, s.bottomBright, s.bottomEdge);
     } else if (u.players > 0) {
         const float at[4][2] = {{1, 1}, {127, 1}, {1, 11}, {127, 11}};
         for (int i = 0; i < std::min(u.players, 4); ++i)
-            line(i, u.corners[i], at[i][0], at[i][1], i % 2 ? 2 : 0, i + 1 == u.up ? 15 : 6);
-        line(4, u.corners[4], 1, 23, 0, 9);
-        line(5, u.corners[5], 127, 23, 2, 9);
+            line(i, u.corners[i], at[i][0], at[i][1], i % 2 ? 2 : 0, i + 1 == u.up ? u.selected : u.unselected, -1);
+        line(4, u.corners[4], 1, 23, 0, 9, -1);
+        line(5, u.corners[5], 127, 23, 2, 9, -1);
     }
+    ultraChange(u);
 }
 
 // One millisecond of everything on the displays.
 void flexStep() {
     for (auto& t : flex.things) flexAnimate(*t);
     for (auto& d : flex.devices) flexAnimate(d->stage);
-    if (Ultra* u = flex.ultra.get(); u && !u->queue.empty() && ++u->shown >= u->queue.front().ms) {
-        u->queue.pop_front();
-        u->shown = 0;
-        ultraShow(*u);
+    if (Ultra* u = flex.ultra.get(); u && !u->queue.empty()) {
+        if (++u->shown >= ultraTime(u->queue.front())) {
+            u->queue.pop_front();
+            u->shown = 0;
+            ultraShow(*u);
+        } else {
+            ultraChange(*u);
+        }
     }
 }
 
+void flexDetach(const FlexActor* child) {
+    const auto from = [child](FlexActor& parent) {
+        parent.children.erase(std::remove(parent.children.begin(), parent.children.end(), child),
+                              parent.children.end());
+    };
+    for (auto& t : flex.things) from(*t->actor);
+    for (auto& d : flex.devices) from(d->screen.stage);
+}
+
+// The size an actor would take by itself.
+float flexPreferred(const FlexActor& a, bool across) {
+    if (a.kind != FlexActor::Kind::Label) return across ? a.naturalWidth : a.naturalHeight;
+    const float dot = std::max(0.5f, std::min(float(a.fontWidth) / 6, float(a.fontHeight) / 9));
+    return across ? dot * float(6 * a.text.size()) : float(a.fontHeight);
+}
+
+FlexThing* flexThing(const VARIANT& v);
 FlexThing* flexThing(const VARIANT& v) {
     VARIANT value;
     VariantInit(&value);
@@ -717,7 +856,28 @@ void setUpFactory(Object& f) {
     });
     f.method("moveto", [ms](const Args& a, VARIANT* out) {
         FlexAction* x = a.size() > 1 ? newAction(Kind::Move, out) : nullptr;
-        if (x) x->x = float(toNumber(a[0])), x->y = float(toNumber(a[1])), x->ms = ms(a, 2);
+        if (!x) return;
+        x->x = float(toNumber(a[0])), x->y = float(toNumber(a[1])), x->ms = ms(a, 2);
+        x->object.property(
+            "ease", [x](VARIANT* v) { setLong(v, x->ease); }, [x](const VARIANT& v) { x->ease = int(toNumber(v)); });
+    });
+    f.method("delayed", [ms](const Args& a, VARIANT* out) {
+        const FlexAction* then = a.size() > 1 ? flexAction(a[1]) : nullptr;
+        VARIANT waiting;
+        VariantInit(&waiting);
+        FlexAction* wait = newAction(Kind::Wait, &waiting);
+        FlexAction* both = newAction(Kind::Sequence, out);
+        if (!wait || !both) return;
+        wait->ms = ms(a, 0);
+        both->parts.push_back(wait);
+        if (then) both->parts.push_back(then);
+    });
+    f.method("seek", [](const Args& a, VARIANT* out) {
+        if (FlexAction* x = newAction(Kind::Seek, out)) x->position = a.empty() ? 0.f : float(toNumber(a[0]));
+    });
+    f.method("addto", [](const Args& a, VARIANT* out) {
+        const FlexThing* parent = a.empty() ? nullptr : flexThing(a[0]);
+        if (FlexAction* x = newAction(Kind::AddTo, out)) x->parent = parent ? parent->actor : nullptr;
     });
     f.method("blink", [ms](const Args& a, VARIANT* out) {
         if (FlexAction* x = newAction(Kind::Blink, out))
@@ -754,6 +914,45 @@ void setUpThing(FlexThing& t) {
     flexNumber(o, "thickness", a.thickness);
     flexNumber(o, "fillcolor", a.fillColor);
     flexNumber(o, "bordercolor", a.borderColor);
+    flexNumber(o, "clearbackground", a.clearBackground);
+    flexNumber(o, "fillparent", a.fillParent);
+    flexNumber(o, "clip", a.clip);
+    flexNumber(o, "scaling", a.scaling);
+    flexNumber(o, "paused", a.paused);
+    o.property(
+        "playspeed", [&a](VARIANT* out) { setNumber(out, a.speed); },
+        [&a](const VARIANT& v) { a.speed = std::clamp(float(toNumber(v)), 0.f, 20.f); });
+    o.property(
+        "alignment", [&a](VARIANT* out) { setLong(out, a.content); },
+        [&a](const VARIANT& v) { a.content = std::clamp(int(toNumber(v)), 0, 8); });
+    o.property(
+        "name", [&a](VARIANT* out) { setString(out, widened(a.name).c_str()); },
+        [&a](const VARIANT& v) { a.name = argument({v}, 0).substr(0, 200); });
+    o.property(
+        "autopack", [](VARIANT* out) { setBool(out, false); },
+        [&a](const VARIANT& v) {
+            if (toNumber(v) != 0) a.width = a.height = 0;  // sized by what it says
+        });
+    o.property("length", [&a](VARIANT* out) { setNumber(out, a.length); });
+    o.property("prefwidth", [&a](VARIANT* out) { setNumber(out, flexPreferred(a, true)); });
+    o.property("prefheight", [&a](VARIANT* out) { setNumber(out, flexPreferred(a, false)); });
+    o.property("childcount", [&a](VARIANT* out) { setLong(out, long(a.children.size())); });
+    o.property("bitmap", [](VARIANT* out) { setLong(out, 0); }, [](const VARIANT&) {});  // no .NET pictures here
+    o.method("setsize", [&a](const Args& v, VARIANT*) {
+        if (v.size() > 1) a.width = float(toNumber(v[0])), a.height = float(toNumber(v[1]));
+    });
+    o.method("pack", [&a](const Args&, VARIANT*) {
+        a.width = flexPreferred(a, true), a.height = flexPreferred(a, false);
+    });
+    o.method("remove", [&a](const Args&, VARIANT*) { flexDetach(&a); });
+    o.method("seek", [&a](const Args& v, VARIANT*) {
+        a.seek = v.empty() ? 0.f : float(toNumber(v[0])), ++a.seeks;
+    });
+    o.method("haschild", [&a](const Args& v, VARIANT* out) {
+        const std::string name = lower(argument(v, 0));
+        setBool(out, std::any_of(a.children.begin(), a.children.end(),
+                                 [&](const FlexActor* c) { return lower(c->name) == name; }));
+    });
     o.property(
         "text", [&a](VARIANT* out) { setString(out, widened(a.text).c_str()); },
         [&a](const VARIANT& v) { a.text = argument({v}, 0).substr(0, 200); });
@@ -858,6 +1057,15 @@ Object* newFlexDevice() {
             }
             VariantClear(&value);
         });
+    flexNumber(d.object, "clear", s.stage.clearBackground);
+    d.object.constant("version", 1009);
+    d.object.preset("runtimeversion", 1009);
+    d.object.preset("rendermode", 2);
+    for (const char* kept : {"gamename", "tablefile"}) d.object.preset(kept, 0);
+    d.object.property(
+        "projectfolder", [&s](VARIANT* out) { setString(out, widened(s.folder).c_str()); },
+        [&s](const VARIANT& v) { s.folder = argument({v}, 0).substr(0, 200); });
+    for (const char* quiet : {"lockrenderthread", "unlockrenderthread"}) d.object.method(quiet, [](const Args&, VARIANT*) {});
     d.object.method("newultradmd", [](const Args&, VARIANT* out) {
         if (Object* ultra = newUltra()) giveObject(*ultra, out);
     });
@@ -910,50 +1118,124 @@ Object* newUltra() {
     u.device = flex.devices.back().get();
     u.device->screen.run = true;
     Object& o = u.object;
-    for (const char* name : {"init", "setvisiblevirtualdmd", "setprojectfolder", "setvideostretchmode", "settablefilename"})
-        o.method(name, [](const Args&, VARIANT*) {});
+    for (const char* name : {"init", "loadsetup", "settablefilename"}) o.method(name, [](const Args&, VARIANT*) {});
+    for (const char* name : {"setvisiblevirtualdmd", "setflipy"})
+        o.method(name, [](const Args&, VARIANT* out) { setBool(out, false); });
+    const auto text = [](const Args& a, size_t i) { return i < a.size() ? argument(a, i) : std::string(); };
+    const auto whole = [](const Args& a, size_t i, int otherwise) { return i < a.size() ? number(a, i) : otherwise; };
+    const auto pause = [whole](const Args& a, size_t i) { return std::clamp(long(whole(a, i, 2000)), 1L, 600000L); };
+    o.method("setprojectfolder", [&u, text](const Args& a, VARIANT*) { u.device->screen.folder = text(a, 0); });
+    o.method("setvideostretchmode", [&u, whole](const Args& a, VARIANT*) {
+        const int mode = whole(a, 0, 0);
+        u.stretch = mode == 0 ? 4 : std::clamp(mode, 1, 3);
+    });
     const auto clear = [&u](const Args&, VARIANT*) {
         u.queue.clear(), u.players = 0, u.board = {}, u.shown = 0;
         ultraShow(u);
     };
     for (const char* name : {"clear", "uninit"}) o.method(name, clear);
-    for (const char* name : {"cancelrendering", "cancelrenderingwithid"})
-        o.method(name, [&u](const Args&, VARIANT*) {
-            u.queue.clear(), u.shown = 0;
-            ultraShow(u);
-        });
+    o.method("cancelrendering", [&u](const Args&, VARIANT*) {
+        u.queue.clear(), u.shown = 0;
+        ultraShow(u);
+    });
+    const auto cancel = [&u](const std::string& id) {
+        if (id.empty() || u.queue.empty()) return;
+        const bool front = u.queue.front().id == id;
+        u.queue.erase(std::remove_if(u.queue.begin(), u.queue.end(), [&](const UltraScene& s) { return s.id == id; }),
+                      u.queue.end());
+        if (front) u.shown = 0, ultraShow(u);
+    };
+    o.method("cancelrenderingwithid", [cancel, text](const Args& a, VARIANT*) { cancel(text(a, 0)); });
     o.method("isrendering", [&u](const Args&, VARIANT* out) { setBool(out, !u.queue.empty()); });
-    for (const char* name : {"getmajorversion", "getminorversion"}) o.method(name, [](const Args&, VARIANT* out) { setLong(out, 1); });
+    for (const char* name : {"getmajorversion", "getminorversion", "getbuildnumber"})
+        o.method(name, [](const Args&, VARIANT* out) { setLong(out, 1); });
     const auto add = [&u](UltraScene scene) {
         if (u.queue.size() >= 50) return;
         u.queue.push_back(std::move(scene));
         if (u.queue.size() == 1) u.shown = 0, ultraShow(u);
     };
-    const auto text = [](const Args& a, size_t i) { return i < a.size() ? argument(a, i) : std::string(); };
-    const auto whole = [](const Args& a, size_t i, int otherwise) { return i < a.size() ? number(a, i) : otherwise; };
-    // Background, top text and its two brightnesses, the same of the bottom
-    // text, how it comes in, ms, how it goes. "WithId" ones have two more first.
-    const std::pair<const char*, size_t> scenes[] = {
-        {"displayscene00", 0}, {"displayscene00ex", 0}, {"displayscene00exwithid", 2}};
-    for (const auto& [name, skip] : scenes)
-        o.method(name, [add, text, whole, skip = skip](const Args& a, VARIANT*) {
-            add({text(a, skip), text(a, skip + 1), text(a, skip + 4), whole(a, skip + 2, 15), whole(a, skip + 5, 15),
-                 std::clamp(long(whole(a, skip + 8, 2000)), 1L, 60000L)});
+    // Background, top text and brightness, the same of the bottom text, how it
+    // comes in, ms, how it goes.
+    o.method("displayscene00", [add, text, whole, pause](const Args& a, VARIANT*) {
+        UltraScene s{text(a, 0), text(a, 1), text(a, 3), whole(a, 2, 15), whole(a, 4, 15), pause(a, 6)};
+        s.in = whole(a, 5, kStill), s.out = whole(a, 7, kStill);
+        add(s);
+    });
+    // The longer forms give an outline brightness after each brightness, and the
+    // last has an id and whether to drop the scenes of that id first.
+    for (const auto& [name, skip] : {std::pair<const char*, size_t>{"displayscene00ex", 0}, {"displayscene00exwithid", 2}})
+        o.method(name, [add, cancel, text, whole, pause, skip = skip](const Args& a, VARIANT*) {
+            UltraScene s{text(a, skip), text(a, skip + 1), text(a, skip + 4), whole(a, skip + 2, 15),
+                         whole(a, skip + 5, 15), pause(a, skip + 8)};
+            s.topEdge = whole(a, skip + 3, -1), s.bottomEdge = whole(a, skip + 6, -1);
+            s.in = whole(a, skip + 7, kStill), s.out = whole(a, skip + 9, kStill);
+            if (skip) {
+                s.id = text(a, 0);
+                if (whole(a, 1, 0)) cancel(s.id);
+            }
+            add(s);
         });
-    // An id, a background, the text and its brightnesses, in, ms, out.
-    o.method("displayscene01", [add, text, whole](const Args& a, VARIANT*) {
-        add({text(a, 1), text(a, 2), {}, whole(a, 3, 15), 15, std::clamp(long(whole(a, 6, 2000)), 1L, 60000L)});
+    // An id, a background, the text, its brightness and outline, in, ms, out.
+    o.method("displayscene01", [add, text, whole, pause](const Args& a, VARIANT*) {
+        UltraScene s{text(a, 1), text(a, 2), {}, whole(a, 3, 15), 15, pause(a, 6)};
+        s.id = text(a, 0), s.topEdge = whole(a, 4, -1), s.in = whole(a, 5, kStill), s.out = whole(a, 7, kStill);
+        add(s);
     });
     o.method("displaytext", [add, text, whole](const Args& a, VARIANT*) {
-        add({{}, text(a, 0), {}, whole(a, 1, 15), 15, 2000});
+        UltraScene s{{}, text(a, 0), {}, whole(a, 1, 15), 15, 2000};
+        s.topEdge = whole(a, 2, -1);
+        add(s);
     });
-    o.method("modifyscene00", [&u, text](const Args& a, VARIANT*) {
-        if (u.queue.empty()) return;
-        u.queue.front().top = text(a, 1), u.queue.front().bottom = text(a, 2);
+    // A background, lines divided by bars, brightness, in, ms, out.
+    o.method("scrollingcredits", [add, text, whole, pause](const Args& a, VARIANT*) {
+        UltraScene s{text(a, 0), {}, {}, whole(a, 2, 15), 15, pause(a, 4)};
+        s.in = whole(a, 3, kStill), s.out = whole(a, 5, kStill);
+        const std::string all = text(a, 1);
+        for (size_t from = 0; from <= all.size() && s.credits.size() < 100;) {
+            const size_t end = std::min(all.find('|', from), all.size());
+            s.credits.push_back(all.substr(from, end - from));
+            from = end + 1;
+        }
+        add(s);
+    });
+    o.method("displayversioninfo", [add](const Args&, VARIANT*) { add({{}, "VXPINBALL", "ULTRADMD", 15, 9, 2000}); });
+    const auto modify = [&u, text, pause](const Args& a, bool timed) {
+        const std::string id = text(a, 0);
+        for (UltraScene& s : u.queue) {
+            if (!id.empty() && s.id != id) continue;
+            s.top = text(a, 1), s.bottom = text(a, 2);
+            if (timed) s.ms = pause(a, 3);
+            break;
+        }
         ultraShow(u);
+    };
+    o.method("modifyscene00", [modify](const Args& a, VARIANT*) { modify(a, false); });
+    o.method("modifyscene00ex", [modify](const Args& a, VARIANT*) { modify(a, true); });
+    // Both give back a number to use as a background.
+    const auto keep = [&u](std::vector<std::string> pictures, int ms, bool loop, VARIANT* out) {
+        if (pictures.empty() || u.videos.size() >= 500) return setLong(out, -1);
+        const std::string number = std::to_string(u.videos.size() + 1);
+        u.videos[number] = {std::move(pictures), ms};
+        u.loops[number] = loop;
+        setLong(out, long(u.videos.size()));
+    };
+    o.method("registervideo", [keep, text, whole](const Args& a, VARIANT* out) {
+        keep(text(a, 2).empty() ? std::vector<std::string>{} : std::vector<std::string>{text(a, 2)}, 33,
+             whole(a, 1, 1) != 0, out);
     });
-    o.method("setscoreboardbackgroundimage", [&u, text](const Args& a, VARIANT*) {
+    o.method("createanimationfromimages", [keep, text, whole](const Args& a, VARIANT* out) {
+        std::vector<std::string> pictures;
+        const std::string all = text(a, 2);
+        for (size_t from = 0; from < all.size() && pictures.size() < 300;) {
+            const size_t end = std::min(all.find(',', from), all.size());
+            if (end > from) pictures.push_back(all.substr(from, end - from));
+            from = end + 1;
+        }
+        keep(std::move(pictures), 1000 / std::clamp(whole(a, 0, 30), 1, 100), whole(a, 1, 1) != 0, out);
+    });
+    o.method("setscoreboardbackgroundimage", [&u, text, whole](const Args& a, VARIANT*) {
         u.board.background = text(a, 0);
+        u.selected = whole(a, 1, 15), u.unselected = whole(a, 2, 6);
         ultraShow(u);
     });
     // Players, whose turn, four scores, lower left and lower right.
@@ -1294,6 +1576,7 @@ struct Game::Script : public IActiveScriptSite {
         if (item.type == ItemType::Primitive) e.color = 0xffffff;  // no tint
         e.material = item.material;
         for (int i = 0; i < 9; ++i) e.pose[i] = item.rotTra[i];
+        if (item.type == ItemType::Flasher) e.pose[2] = item.rotation;
         e.pose[9] = item.center.x, e.pose[10] = item.center.y, e.pose[11] = item.z;
         for (int i = 0; i < 3; ++i) e.pose[12 + i] = item.size[i];
 
@@ -1381,6 +1664,13 @@ struct Game::Script : public IActiveScriptSite {
                     for (const Flipper& f : physics.flippers())
                         if (f.item == index) setNumber(out, f.angle);
                 });
+                for (const auto& [name, at] : {std::pair<const char*, int>{"x", 9}, {"y", 10}})
+                    o.property(
+                        name, [&e, at = at](VARIANT* out) { setNumber(out, e.pose[at]); },
+                        [this, &e, index, at = at](const VARIANT& v) {
+                            e.pose[at] = float(toNumber(v));
+                            physics.moveFlipper(index, {e.pose[9], e.pose[10]});
+                        });
                 break;
             case ItemType::Plunger:
                 // Where the rod is: 25 pulled right back, its park position at rest.
@@ -1434,6 +1724,10 @@ struct Game::Script : public IActiveScriptSite {
                     "intensityscale", [&e](VARIANT* out) { setNumber(out, e.brightness); },
                     [&e](const VARIANT& v) { e.brightness = float(toNumber(v)); });
                 o.member("imagea") = o.member("image");
+                for (const auto& [name, at] : {std::pair<const char*, int>{"rotx", 0}, {"roty", 1}, {"rotz", 2}})
+                    o.property(
+                        name, [&e, at = at](VARIANT* out) { setNumber(out, e.pose[at]); },
+                        [&e, at = at](const VARIANT& v) { e.pose[at] = float(toNumber(v)); });
                 for (const auto& [name, at] : {std::pair<const char*, int>{"x", 9}, {"y", 10}, {"height", 11}})
                     o.property(
                         name, [&e, at = at](VARIANT* out) { setNumber(out, e.pose[at]); },
@@ -1477,6 +1771,8 @@ struct Game::Script : public IActiveScriptSite {
                             e.pose[i] = to;
                             ++e.moves;
                         });
+                // The editor's numbering of the first nine, which scripts use too.
+                for (int i = 0; i < 9; ++i) o.member("rotandtra" + std::to_string(i)) = o.member(names[i]);
                 break;
             }
             case ItemType::Kicker:
@@ -1497,6 +1793,9 @@ struct Game::Script : public IActiveScriptSite {
                     [this, index](const VARIANT& v) { physics.setEnabled(index, toNumber(v) != 0); });
                 o.property("ballcntover", [this, index](VARIANT* out) { setLong(out, physics.ballCount(index)); });
                 o.property("ballcount", [this, index](VARIANT* out) { setLong(out, physics.ballCount(index)); });
+                break;
+            case ItemType::Trigger:
+                o.property("ballcntover", [this, index](VARIANT* out) { setLong(out, physics.ballCount(index)); });
                 break;
             case ItemType::TextBox:
                 o.property(
@@ -1522,6 +1821,16 @@ struct Game::Script : public IActiveScriptSite {
                     [&e](const VARIANT& v) { e.value = toNumber(v); });
                 break;
             case ItemType::Light:
+                for (const auto& [name, at] : {std::pair<const char*, int>{"x", 9}, {"y", 10}})
+                    o.property(
+                        name, [&e, at = at](VARIANT* out) { setNumber(out, e.pose[at]); },
+                        [&e, at = at](const VARIANT& v) { e.pose[at] = float(toNumber(v)); });
+                // How bright it is this moment, part way through fading or not.
+                o.property("getinplayintensity", [this, &e](VARIANT* out) {
+                    const float to = powered(e) ? 1.f : 0.f;
+                    const float level = (to > e.level ? e.fadeUp : e.fadeDown) > 0 ? e.level : to;
+                    setNumber(out, level * e.intensity);
+                });
                 o.property(
                     "color", [&e](VARIANT* out) { setLong(out, int(e.color)); },
                     [&e](const VARIANT& v) { e.color = uint32_t(toNumber(v)); });
@@ -1976,6 +2285,9 @@ void Game::step() {
     }
     physics_->step();
     const auto events = physics_->takeEvents();
+    ++time_;
+    for (const Event& e : events)
+        if (e.type == Event::Hit && table_.items[size_t(e.item)].type == ItemType::Bumper) struck_[e.item] = time_;
     if (houseRules_ && !over())
         for (const Event& e : events) award(e);
     if (!script_) {
@@ -2398,7 +2710,22 @@ Flash Game::flash(int item) const {
     if (!script_) return {it.visible ? std::clamp(it.alpha / 100, 0.f, 1.f) : 0, it.color};
     const auto& e = *script_->elements[size_t(item)];
     return {e.visible ? std::clamp(e.opacity / 100, 0.f, 1.f) * std::clamp(e.brightness, 0.f, 1.f) : 0, e.color,
-            {e.pose[9] - it.center.x, e.pose[10] - it.center.y}, e.pose[11] - it.z};
+            {e.pose[9] - it.center.x, e.pose[10] - it.center.y}, e.pose[11] - it.z, e.pose[2] - it.rotation,
+            // Seen from above, tipping it shortens it.
+            std::clamp(std::fabs(std::cos(e.pose[0] * 0.0174532925f)) /
+                           std::max(0.1f, std::fabs(std::cos(it.rotTra[0] * 0.0174532925f))), 0.05f, 4.f)};
+}
+Vec2 Game::shift(int item) const {
+    if (!script_) return {};
+    const auto& e = *script_->elements[size_t(item)];
+    const Vec2 at = table_.items[size_t(item)].center;
+    return {e.pose[9] - at.x, e.pose[10] - at.y};
+}
+float Game::struck(int item) const {
+    constexpr int kFor = 220;  // ms
+    const auto found = struck_.find(item);
+    if (found == struck_.end() || time_ - found->second >= kFor) return 0;
+    return 1 - float(time_ - found->second) / kFor;
 }
 float Game::swing(int item) const { return physics_->swingAngle(item); }
 unsigned Game::moves(int item) const { return script_ ? script_->elements[size_t(item)]->moves : 0; }

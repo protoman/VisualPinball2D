@@ -349,6 +349,22 @@ int main() {
         }
     }
     if (!failures) std::printf("physics: all checks passed\n");
+    // A ball dropped dead straight on a level ledge does not balance there.
+    {
+        Table c;
+        c.right = 1000;
+        c.bottom = 2000;
+        Item ledge;
+        ledge.type = ItemType::Wall;
+        ledge.name = "Ledge";
+        ledge.points = {{{480, 530}}, {{520, 530}}, {{520, 560}}, {{480, 560}}};
+        c.items = {ledge};
+        Physics p(c);
+        p.setBall({{500, 480}, {0, 0}});
+        for (int ms = 0; ms < 2500; ++ms) p.step();
+        CHECK(!p.balls().empty() && p.ball().pos.y > 600);
+        CHECK(p.ball().searches == 0);
+    }
     // A ball set down with a kick of no strength is a captive: it stays put.
     {
         Table c;

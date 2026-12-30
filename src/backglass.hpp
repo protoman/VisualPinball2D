@@ -36,6 +36,12 @@ struct Backglass {
             std::vector<int> on, off;  // bulbs
             int waitOn = 0, waitOff = 0;  // intervals to stay after each
         };
+        // A lamp (1), solenoid (2) or lighting string (3) that works it.
+        struct Join { int type = 1, id = 0; bool inverted = false; };
+        std::vector<Join> joins;
+        int stops = 1;        // when its trigger goes off: 1 at once, else at the end of the round
+        bool random = false;  // one of those sharing a trigger is picked each time
+        bool dark = false;    // every other lamp is off while it runs
         std::string name;
         int interval = 100, loops = 1;  // ms; 0 loops: until stopped
         bool autostart = false;
@@ -59,6 +65,27 @@ bool backglassLit(const Backglass::Lamp& lamp, const BackglassState& state);
 // it is over.
 std::map<int, bool> animationAt(const Backglass::Animation& animation, long ms);
 
+// Runs the animations: those the script or the file starts, and those a lamp,
+// solenoid or lighting string starts and stops.
+class AnimationPlayer {
+public:
+    explicit AnimationPlayer(const Backglass& glass) : glass_(glass), running_(glass.animations.size()) {}
+    // The bulbs held on or off now, and whether all others are to be dark.
+    std::map<int, bool> update(const BackglassState& state, uint32_t now, bool& dark);
+
+private:
+    struct Running {
+        unsigned start = 0;  // the script's starts seen
+        uint32_t since = 0;
+        bool playing = false, begun = false;
+        long stopRound = -1;  // the round after which it stops
+    };
+    const Backglass& glass_;
+    std::vector<Running> running_;
+    std::map<std::pair<int, int>, bool> triggers_;  // by type and number, as last seen
+    int picked_ = -1;                               // the one last started at random
+};
+
 class BackglassView {
 public:
     BackglassView(SDL_Renderer* renderer, const Backglass& glass);
@@ -69,12 +96,10 @@ public:
     void draw(const BackglassState& state, const SDL_FRect& area);  // top aligned
 
 private:
-    // Each animation running: which start of it, and when that was seen.
-    struct Running { unsigned start = 0; uint32_t since = 0; };
-    std::map<std::string, Running> running_;
     SDL_Texture* load(const std::vector<uint8_t>& file, float scale);
     SDL_Renderer* renderer_;
     const Backglass& glass_;
+    AnimationPlayer animations_;
     SDL_Texture* picture_ = nullptr;
     std::vector<SDL_Texture*> lamps_;
     std::map<std::string, SDL_Texture*> digits_;

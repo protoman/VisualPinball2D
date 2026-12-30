@@ -29,21 +29,25 @@ private:
         std::vector<SDL_Surface*> frames;
         std::vector<int> delays;  // ms
         int length = 0;
+        int wide = 0, high = 0;   // as stored
         ~Clip();
     };
     struct Loading {
         std::future<std::shared_ptr<Clip>> coming;
         std::shared_ptr<Clip> clip;
         SDL_Texture* texture = nullptr;
-        int shown = -1;
+        int shown = -1, seeks = 0;
+        double at = 0;  // ms into it
         Uint64 since = 0, used = 0;
     };
-    void actor(const FlexActor& a, float x, float y);
-    void clip(const FlexActor& a, const SDL_FRect& to);
+    // Where its parent has put an actor: origin, size, scale and brightness.
+    struct Place { float x, y, width, height, zoom, fade; };
+    void actor(const FlexActor& a, const Place& parent);
+    void clip(const FlexActor& a, const SDL_FRect& box, float zoom, float fade);
     void segments(const FlexScreen& screen);
 
     SDL_Renderer* renderer_;
-    std::string folder_;
+    std::string folder_, project_;  // the table's, and the script's below it
     SDL_Texture* canvas_ = nullptr;
     int width_ = 0, height_ = 0;
     std::map<std::string, Loading> clips_;
