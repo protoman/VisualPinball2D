@@ -51,12 +51,14 @@ dpkg-deb --root-owner-group --build "$pkg" "dist/vxpinball_${VERSION}_amd64.deb"
 app=/tmp/VXPinball.AppDir
 rm -rf "$app"
 cp -a "$root" "$app"
+cp /opt/sdl/licenses/*.txt "$app/usr/share/doc/vxpinball/licenses/"
 printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/vxpinball" "$@"\n' > /tmp/AppRun
 chmod 755 /tmp/AppRun
 curl -fsSL -o /tmp/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage
 chmod 755 /tmp/linuxdeploy
 cd /tmp
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 LINUXDEPLOY_OUTPUT_VERSION="$VERSION" NO_STRIP=1 ./linuxdeploy \
+# Its own SDL_image and SDL_mixer, not the system's: see the Dockerfile.
+LD_LIBRARY_PATH=/opt/sdl/lib APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 LINUXDEPLOY_OUTPUT_VERSION="$VERSION" NO_STRIP=1 ./linuxdeploy \
     --appdir "$app" --deploy-deps-only "$app/usr/lib/vxpinball" --custom-apprun /tmp/AppRun \
     --desktop-file "$app/usr/share/applications/vxpinball.desktop" \
     --icon-file "$app/usr/share/icons/hicolor/scalable/apps/vxpinball.svg" --output appimage
