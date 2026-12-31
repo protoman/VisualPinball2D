@@ -7,6 +7,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -32,6 +33,7 @@ struct Options {
     bool beside = false;  // display beside the table
     bool tableOptions = false;  // with the table's options open
     int turn = -1;        // for tate mode; below 0: as remembered
+    bool setup = false;   // start at the controller setup
     std::string saves;    // folder for what tables remember; empty keeps nothing
 };
 
@@ -90,13 +92,18 @@ struct Settings {
     int sound = 10, music = 10;  // volumes, out of 10
     bool fullscreen = false, lighting = true, backglass = true, beside = false;
     int turn = 0;  // tate mode: degrees
+    std::string controlsFile;  // where the chosen buttons are kept
+    bool askControls = false;  // none chosen yet
     std::string table;  // the file name of the one last played
 
     void load() {
         if (char* folder = SDL_GetPrefPath("VXPinball", "VXPinball")) {
             file = std::string(folder) + "settings.txt";
+            controlsFile = std::string(folder) + "controls.txt";
             SDL_free(folder);
         }
+        fullscreen = true;  // unless the player left it
+        askControls = !controlsFile.empty() && !fs::exists(controlsFile);
         if (FILE* f = file.empty() ? nullptr : std::fopen(file.c_str(), "r")) {
             char line[1024];
             while (std::fgets(line, sizeof line, f)) {
@@ -277,8 +284,84 @@ void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vecto
     line(footer, float(h) - row);
 }
 
+// Asks for a button or key for each action. First one is held on the controller,
+// or the keyboard, to be set up; holding one on another adds that too. Escape,
+// or holding a button of one already added, leaves things as they were, and
+// Delete restores what the program came with. False if the window was closed.
+bool setUpControls(SDL_Renderer* renderer, Settings& settings, Gamepads& pads, const std::string& screenshot = {}) {
+    Setup setup;
+    const auto finish = [&] {
+        if (!settings.controlsFile.empty()) pads.controls.save(settings.controlsFile);
+        settings.askControls = false;
+        SDL_FlushEvents(SDL_KEYDOWN, SDL_KEYUP);
+        SDL_FlushEvents(SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP);
+        return true;
+    };
+    while (!setup.done()) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e) && !setup.done()) {
+            if (e.type == SDL_QUIT) return false;
+            if (e.type == SDL_JOYDEVICEADDED) pads.translate(e);
+            const bool key = e.type == SDL_KEYDOWN || e.type == SDL_KEYUP;
+            if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) return finish();
+            if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_DELETE) return pads.controls = {}, finish();
+            if (key && !e.key.repeat)
+                setup.input(Controls::key(e.key.keysym.sym), e.type == SDL_KEYDOWN, SDL_GetTicks());
+            for (const auto& [source, down] : pads.read(e)) setup.input(source, down, SDL_GetTicks());
+        }
+        setup.tick(SDL_GetTicks());
+        if (setup.leave) return finish();
+        if (setup.done()) break;
+        int w = 0, h = 0;
+        screen::begin(renderer);
+        screen::size(renderer, &w, &h);
+        SDL_SetRenderDrawColor(renderer, 12, 12, 18, 255);
+        SDL_RenderClear(renderer);
+        const float dot = std::max(2.f, std::floor(std::min(float(w) / 200, float(h) / 400)));
+        const auto line = [&](const std::string& text, float y) {
+            drawText(renderer, text, (float(w) - 6 * dot * float(text.size())) / 2, y, dot);
+        };
+        const float middle = float(h) / 2;
+        SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+        line("SET UP CONTROLS", 14 * dot);
+        if (setup.joined.empty()) {
+            SDL_SetRenderDrawColor(renderer, 210, 210, 220, 255);
+            line("HOLD A BUTTON OR KEY", middle - 30 * dot);
+            line("ON WHAT YOU PLAY WITH", middle - 16 * dot);
+            const SDL_FRect frame{float(w) * 0.2f, middle + 6 * dot, float(w) * 0.6f, 6 * dot};
+            SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
+            SDL_RenderDrawRectF(renderer, &frame);
+            const SDL_FRect full{frame.x, frame.y, frame.w * setup.joining(SDL_GetTicks()), frame.h};
+            SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+            SDL_RenderFillRectF(renderer, &full);
+        } else {
+            const Action& action = actions()[setup.at];
+            SDL_SetRenderDrawColor(renderer, 210, 210, 220, 255);
+            line("PRESS A BUTTON OR KEY FOR", middle - 30 * dot);
+            SDL_SetRenderDrawColor(renderer, 255, 176, 40, 255);
+            line(action.name, middle - 12 * dot);
+            SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
+            line(std::to_string(setup.at + 1) + " OF " + std::to_string(actions().size()), middle + 6 * dot);
+            if (!action.needed) line("PRESS MENU TO SKIP IT", middle + 26 * dot);
+            line("TO ADD A SECOND CONTROLLER", float(h) - 94 * dot);
+            line("HOLD ONE OF ITS BUTTONS", float(h) - 80 * dot);
+            line("HOLD A BUTTON OF THIS ONE", float(h) - 60 * dot);
+            line("TO LEAVE AS IT IS", float(h) - 46 * dot);
+        }
+        SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
+        line("ESC LEAVES AS IT IS", float(h) - 32 * dot);
+        line("DEL RESTORES DEFAULTS", float(h) - 18 * dot);
+        screen::end(renderer);
+        if (!screenshot.empty()) return saveScreenshot(renderer, screenshot), false;
+        SDL_RenderPresent(renderer);
+        SDL_Delay(10);
+    }
+    pads.controls.take(setup.chosen);
+    return finish();
+}
+
 // The pause menu's entries, in order.
-enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, BackglassEntry, DisplayEntry, Tate, OptionsEntry, Tables, Quit, Entries };
+enum Entry { Resume, Restart, ZoomEntry, FullScreen, Sound, Music, Lighting, BackglassEntry, DisplayEntry, Tate, OptionsEntry, ControlsEntry, Tables, Quit, Entries };
 
 std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen, bool hasBackglass, size_t tableOptions) {
     const std::string zoom = s.level > 1 ? std::to_string(int(std::lround(s.level * 100))) + "%" : "OFF";
@@ -293,13 +376,34 @@ std::vector<std::string> pauseEntries(const Settings& s, bool fullscreen, bool h
             std::string("DISPLAY: ") + (s.beside ? "AT SIDE" : "ON TOP"),
             std::string("TATE: ") + (s.turn == 90 ? "RIGHT" : s.turn == 270 ? "LEFT" : "OFF"),
             tableOptions ? "TABLE OPTIONS" : "TABLE OPTIONS: NONE",
+            "SET UP CONTROLS",
             "CHOOSE ANOTHER TABLE",
             "QUIT GAME"};
 }
 
 // The game key a keyboard key or gamepad button stands for, if any.
-bool gameKey(const SDL_Event& e, Key& key) {
+// The default key for an action gives way once the player chose another.
+bool gameKey(const SDL_Event& e, Key& key, const Controls& controls) {
     if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+        SDL_GameControllerButton stands = SDL_CONTROLLER_BUTTON_INVALID;
+        switch (e.key.keysym.sym) {
+            case SDLK_LSHIFT: stands = SDL_CONTROLLER_BUTTON_LEFTSHOULDER; break;
+            case SDLK_RSHIFT: stands = SDL_CONTROLLER_BUTTON_RIGHTSHOULDER; break;
+            case SDLK_RETURN:
+            case SDLK_SPACE:
+            case SDLK_DOWN: stands = SDL_CONTROLLER_BUTTON_A; break;
+            case SDLK_LCTRL: stands = SDL_CONTROLLER_BUTTON_LEFTSTICK; break;
+            case SDLK_RCTRL: stands = SDL_CONTROLLER_BUTTON_RIGHTSTICK; break;
+            case SDLK_z: stands = SDL_CONTROLLER_BUTTON_DPAD_LEFT; break;
+            case SDLK_SLASH: stands = SDL_CONTROLLER_BUTTON_DPAD_RIGHT; break;
+            case SDLK_UP: stands = SDL_CONTROLLER_BUTTON_DPAD_UP; break;
+            case SDLK_KP_1:
+            case SDLK_1: stands = SDL_CONTROLLER_BUTTON_Y; break;
+            case SDLK_KP_5:
+            case SDLK_5: stands = SDL_CONTROLLER_BUTTON_X; break;
+            default: break;
+        }
+        if (controls.hasKey(stands)) return false;
         switch (e.key.keysym.sym) {
             case SDLK_LSHIFT: key = Key::LeftFlipper; return true;
             case SDLK_RSHIFT: key = Key::RightFlipper; return true;
@@ -497,6 +601,8 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
                     settings.fit(renderer, view);
                 } else if (entry == OptionsEntry && nav == Nav::Accept) {
                     if (!game->options().empty()) optionRow = 0;
+                } else if (entry == ControlsEntry && nav == Nav::Accept) {
+                    if (!setUpControls(renderer, settings, pads)) return false;
                 } else if (entry == Quit && nav == Nav::Accept) {
                     settings.save();
                     return false;
@@ -516,8 +622,10 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
                                               : e.key.keysym.sym == SDLK_DOWN);
                 const bool down = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
                 const bool holding =
-                    pad ? SDL_GameControllerGetButton(SDL_GameControllerFromInstanceID(e.cbutton.which),
-                                                      SDL_CONTROLLER_BUTTON_BACK) != 0
+                    pad ? pads.held(SDL_CONTROLLER_BUTTON_BACK) ||
+                              (!e.cbutton.padding1 &&
+                               SDL_GameControllerGetButton(SDL_GameControllerFromInstanceID(e.cbutton.which),
+                                                           SDL_CONTROLLER_BUTTON_BACK) != 0)
                         : SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_V] != 0;
                 if (arrow && down && holding) {
                     zooming[up] = true;
@@ -539,7 +647,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
                 else if (e.key.keysym.sym == SDLK_b) flipBackglass();
             }
             Key key;
-            if (!gameKey(e, key)) continue;
+            if (!gameKey(e, key, pads.controls)) continue;
             const bool down = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
             if (down && game->over() && (key == Key::Start || key == Key::Plunger)) restart(), held.clear();  // play again
             else if (down || held.count(key)) press(key, down);
@@ -594,8 +702,9 @@ int choose(SDL_Renderer* renderer, const std::vector<fs::path>& tables, int sele
            const Options& options, Settings& settings, Gamepads& pads) {
     std::vector<std::string> entries;
     for (const fs::path& table : tables) entries.push_back(table.stem().string());
+    entries.push_back("SET UP CONTROLS");
     entries.push_back("QUIT GAME");
-    const int count = int(entries.size()), quit = count - 1;
+    const int count = int(entries.size()), quit = count - 1, controls = count - 2;
     selected = std::clamp(selected, 0, quit);
     while (true) {
         SDL_Event e;
@@ -613,7 +722,10 @@ int choose(SDL_Renderer* renderer, const std::vector<fs::path>& tables, int sele
                 case Nav::Up: selected = (selected + count - 1) % count; break;
                 case Nav::Down: selected = (selected + 1) % count; break;
                 case Nav::Accept:
-                case Nav::Start: return selected == quit ? -1 : selected;
+                case Nav::Start:
+                    if (selected != controls) return selected == quit ? -1 : selected;
+                    if (!setUpControls(renderer, settings, pads)) return -1;
+                    break;
                 default: break;
             }
         }
@@ -645,6 +757,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--started")) options.started = true;  // for screenshots of a game
         else if (!std::strcmp(argv[i], "--paused")) options.paused = true;    // likewise
         else if (!std::strcmp(argv[i], "--side")) options.beside = true;      // display beside the table
+        else if (!std::strcmp(argv[i], "--setup")) options.setup = true;
         else if (!std::strcmp(argv[i], "--options")) options.paused = options.tableOptions = true;
         else if (!std::strcmp(argv[i], "--rotate") && i + 1 < argc) options.turn = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--screenshot") && i + 1 < argc) options.screenshot = argv[++i];
@@ -697,6 +810,7 @@ int main(int argc, char** argv) {
     Gamepads pads;
     // A size given on the command line, or a screenshot, decides the zoom itself.
     if (!sized && options.screenshot.empty()) settings.load();
+    if (!settings.controlsFile.empty()) pads.controls.load(settings.controlsFile);
     if (options.beside) settings.beside = true;
     if (options.turn == 0 || options.turn == 90 || options.turn == 270) settings.turn = options.turn;
     screen::turned = settings.turn;
@@ -729,7 +843,18 @@ int main(int argc, char** argv) {
     settings.fullscreen = settings.fullscreen || fullscreen;
     std::string message;
     bool again = true;
-    if (!menu) {  // straight into the table; its folder is the menu after it
+    if (options.setup) {
+        setUpControls(renderer, settings, pads, options.screenshot);
+        again = !options.screenshot.empty() ? false : again;
+        if (!options.screenshot.empty()) tables.clear();
+    }
+    // The first time, ask what does what.
+    SDL_PumpEvents();
+    if (again && settings.askControls) {
+        for (SDL_Event e; SDL_PollEvent(&e);) pads.translate(e);  // take the joysticks up
+        again = setUpControls(renderer, settings, pads);
+    }
+    if (again && !menu) {  // straight into the table; its folder is the menu after it
         const std::string name = fs::path(path).stem().string();
         loading(renderer, name, "READING TABLE", 1);
         if (load(path, single).empty()) {

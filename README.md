@@ -59,8 +59,8 @@ way it was turned.
 Music a table plays with `PlayMusic` is read from a `music` folder beside the table.
 
 Hold `V` and press `Up`/`Down` to zoom in and out, or resize or maximise the
-window. Zoomed in, the view follows the ball. The zoom is remembered, and
-`Alt+Enter` switches to full screen and back.
+window. Zoomed in, the view follows the ball. The zoom is remembered. The game
+starts in full screen; `Alt+Enter` switches to a window and back.
 
 A machine's service menu is worked with `7` (cancel), `8` (down), `9` (up) and
 `0` (enter), and `End` opens or shuts the coin door.
@@ -72,6 +72,14 @@ outlines, `L` lighting on and off. `Esc` pauses, with a menu for restarting,
 zoom, full screen, volume, lighting, the backglass, where the display goes, tate
 mode, the table's own options, choosing another table and quitting. The table list
 has an entry to quit.
+
+The first run asks which button or key does each thing. First hold a button or
+key for two seconds on what you play with; hold one on another controller or
+the keyboard to add it. Only those are listened to, and keys, buttons, d-pads,
+sticks and triggers may be mixed. `MENU` passes over the optional ones, `Esc`
+or holding a controller button for two seconds, leaves things as they were,
+and `Delete` restores the defaults. `SET UP CONTROLS` in the menus asks again.
+The defaults below hold for whatever was not chosen.
 
 On a gamepad: shoulders are the flippers, `A` or d-pad down the plunger, d-pad
 left, right and up nudge, `X` coin, `Y` start, `Start` the menu, and `Select`
