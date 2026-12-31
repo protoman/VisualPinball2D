@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="48" fill="#14141c"/>
+  <circle cx="128" cy="92" r="52" fill="#c9ced8"/>
+  <circle cx="110" cy="74" r="16" fill="#ffffff"/>
+  <path d="M42 172 L112 206" stroke="#e8970f" stroke-width="28" stroke-linecap="round"/>
+  <path d="M214 172 L144 206" stroke="#e8970f" stroke-width="28" stroke-linecap="round"/>
+</svg>

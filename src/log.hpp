@@ -12,6 +12,13 @@
 #ifdef __linux__
 #include <unistd.h>
 #endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #ifdef __GLIBC__
 #include <csignal>
 #include <execinfo.h>
@@ -36,10 +43,24 @@ inline long figure(const char* path, const char* name) {
     std::fclose(f);
     return value;
 }
+#ifdef _WIN32
+// Windows pages to disk by itself, so only the figures are wanted.
+inline MEMORYSTATUSEX memory() {
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof status;
+    GlobalMemoryStatusEx(&status);
+    return status;
+}
+inline long used() { return 0; }
+inline long free() { return long(memory().ullAvailPhys >> 20); }
+inline long total() { return long(memory().ullTotalPhys >> 20); }
+inline long swap() { return long(memory().ullAvailPageFile >> 20); }
+#else
 inline long used() { return figure("/proc/self/status", "VmRSS:") / 1024; }          // MB
 inline long free() { return figure("/proc/meminfo", "MemAvailable:") / 1024; }       // MB
 inline long total() { return figure("/proc/meminfo", "MemTotal:") / 1024; }          // MB
 inline long swap() { return figure("/proc/meminfo", "SwapFree:") / 1024; }           // MB
+#endif
 
 // A line with the time and the memory, on disk before it returns.
 inline void line(const char* format, ...) {
@@ -123,7 +144,9 @@ inline void open(const std::string& folder) {
     for (int signal : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL}) sigaction(signal, &action, nullptr);
 #endif
     line("started; memory %ld MB, keeping %ld MB free", total(), reserve());
+#ifdef __linux__
     if (SDL_Thread* thread = SDL_CreateThread(watch, "memory", nullptr)) SDL_DetachThread(thread);
+#endif
 }
 
 // What the guard left the last time, once.

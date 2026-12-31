@@ -24,6 +24,13 @@ The first build downloads libwinevbs, the VBScript engine, and PinMAME, which
 takes a while (`-DVXPINBALL_PINMAME=OFF` leaves PinMAME out). `--noscript` ignores
 the table script.
 
+## Downloads
+
+Ready-built packages for Recalbox on a Pi 3, Linux and Windows are on the
+[releases page](https://github.com/protoman/VisualPinball2D/releases); see
+`docs/manual.md`. `tools/package-linux.sh` builds the `.deb` and AppImage (in
+Docker) and `tools/build-windows.sh` the Windows zip (with llvm-mingw).
+
 ## Raspberry Pi with Recalbox
 
 Tried on a Raspberry Pi 3B with Recalbox 10.1.2 (32-bit). Docker does the cross
@@ -42,7 +49,7 @@ Some tables run the program of the real machine under PinMAME. Put its ROM set,
 zipped and named as PinMAME names it (`ij_l7.zip`, `galaxy.zip`), in `roms/`.
 ROMs are copyrighted and not part of VXPinball. A set may need files of its parent
 set too, in a zip of its own. Without the ROM the table is still playable, with
-simple rules of our own.
+simple rules of our own; the score bar says which ROM is missing.
 
 These behave like the machine: insert coins (`5`) and press start (`1`) once it
 has finished its self-test, some ten seconds after the table opens. The first time
@@ -150,4 +157,4 @@ Any other table gets three balls and points for what the ball hits.
 - [x] Display beside the table, and tate mode
 - [x] Surface scatter, UltraDMD, FlexDMD animations and effects
 - [x] Backglass animations, started by the script, lamps or solenoids
-- [ ] Recalbox / Pi 3 (32-bit ARM) build
+- [x] Recalbox / Pi 3 (32-bit ARM) build

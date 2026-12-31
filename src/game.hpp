@@ -81,6 +81,8 @@ public:
     const BackglassState& backglass() const { return backglass_; }
     const FlexScreen* screen() const;  // the script's own display, or null
     bool romRunning() const;  // PinMAME is running the machine's program
+    // Why a machine's table is played with basic rules instead; empty if it is not.
+    const std::string& missingRom() const { return missing_; }
     void pause(bool on);
     // Lines for the score display.
     std::vector<std::string> display() const;
@@ -147,6 +149,7 @@ private:
     bool coin_ = false;       // a coin is in and Start has not used it yet
     int startedAt_ = -1;      // script time of that Start, ms
     bool houseRules_ = true;
+    std::string missing_;  // see missingRom()
     std::vector<SoundRequest> effects_;
     std::map<std::string, long> heard_;  // when each kind of effect last played
     long stepped_ = 0;                   // ms

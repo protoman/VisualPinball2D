@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VXPinball
+Comment=2D pinball player for .vpx tables
+Exec=vxpinball
+Icon=vxpinball
+Categories=Game;ArcadeGame;
+Terminal=false

@@ -4,6 +4,12 @@
 // drive 3D effects we do not draw still run.
 #include "game.hpp"
 #include "rom.hpp"
+#ifdef __MINGW32__
+// The script engine's headers have their own __uuidof, which MinGW's would
+// displace. Its base header goes first, so as not to come back.
+#include <_mingw.h>
+#undef __uuidof
+#endif
 #include <libwinevbs.h>
 
 #include <libwinevbs.h>
@@ -19,7 +25,11 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#ifdef _WIN32
+#include <stdlib.h>
+#else
 #include <unistd.h>
+#endif
 #include <utility>
 #include <map>
 #include <set>
@@ -244,11 +254,17 @@ std::string readScript(const std::string& name, const std::string& tableDirector
     std::vector<std::string> folders{tableDirectory, tableDirectory + "/scripts"};
     if (const char* env = std::getenv("VXPINBALL_SCRIPTS")) folders.push_back(env);
     folders.push_back("scripts");
+    std::string path;
+#ifdef _WIN32
+    char* own = nullptr;
+    if (_get_pgmptr(&own) == 0 && own) path = own;
+#else
     char exe[4096];
     const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        std::string path(exe, size_t(n));
-        path.erase(path.find_last_of('/'));
+    if (n > 0) path.assign(exe, size_t(n));
+#endif
+    if (!path.empty()) {
+        path.erase(path.find_last_of("/\\"));
         folders.push_back(path + "/scripts");
         folders.push_back(path + "/../scripts");
     }
@@ -1333,6 +1349,23 @@ bool hasOwnGame(const std::string& script) {
     return false;
 }
 
+// Whether the script hands the game over to a real machine's program. Many
+// other tables name a "cGameName" too, only to file their settings under.
+bool runsMachine(const std::string& script) {
+    std::istringstream in(script);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = lower(line.substr(0, line.find('\'')));
+        const size_t first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        if (line.compare(first, 4, "sub ") == 0 || line.compare(first, 8, "private ") == 0) continue;
+        if (line.find("loadvpm") != std::string::npos ||
+            line.find("createobject(\"vpinmame.controller\")") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 // Inside "Sub Bumper1_Hit", Me means Bumper1. The engine only knows Me in
 // classes, so put the item's name in its place.
 std::string resolveMe(const std::string& script, const std::set<std::string>& items) {
@@ -2224,6 +2257,16 @@ Game::Game(const Table& table, bool useScript, std::string saveFile, bool backgl
     const bool scripted = useScript && table.script.find_first_not_of(" \t\r\n") != std::string::npos;
     physics_ = std::make_unique<Physics>(table, scripted);
     if (!scripted) return;
+    // A machine's table has no game without its ROM: its script waits for the
+    // machine to serve balls and work the flippers. Do without the script then.
+    const std::string machine = runsMachine(table.script) ? romName(table.script) : std::string();
+    if (!machine.empty() && !rom::available(machine)) {
+        missing_ = "NO ROM: " + machine + ".ZIP";
+        std::fprintf(stderr, "%s; playing with basic rules\n", missing_.c_str());
+        rom::stop();
+        physics_ = std::make_unique<Physics>(table);
+        return;
+    }
     backglassState = backglass ? &backglass_ : nullptr;
     houseRules_ = !hasOwnGame(table.script);
     glf_ = lower(table.script).find("glf_gamestarted") != std::string::npos;
@@ -2238,8 +2281,14 @@ Game::Game(const Table& table, bool useScript, std::string saveFile, bool backgl
     script_->values = &save_.values;
     const bool loaded = script_->start();
     if (romStarted) houseRules_ = false;  // the machine keeps the rules
-    if (!loaded) {
-        std::fprintf(stderr, "the table script failed to load; playing without it\n");
+    // Likewise a ROM that did not start, for lack of some of its files.
+    if (loaded && !machine.empty() && !romStarted) {
+        missing_ = "ROM INCOMPLETE: " + machine;
+        std::fprintf(stderr, "%s; playing with basic rules\n", missing_.c_str());
+        rom::stop();
+    }
+    if (!loaded || !missing_.empty()) {
+        if (!loaded) std::fprintf(stderr, "the table script failed to load; playing without it\n");
         script_.reset();
         physics_ = std::make_unique<Physics>(table);
         houseRules_ = true;
@@ -2650,6 +2699,7 @@ std::vector<std::string> Game::display() const {
             return {"GAME OVER   " + points,
                     newBest_ ? "NEW HIGH SCORE!  PRESS 1" : (best() ? record + "   " : "") + "PRESS 1 TO PLAY"};
         std::vector<std::string> lines{"BALL " + std::to_string(ball_) + "/" + std::to_string(kBalls) + "   " + points};
+        if (!missing_.empty()) lines.push_back(missing_);
         if (best()) lines.push_back(record);
         return lines;
     }

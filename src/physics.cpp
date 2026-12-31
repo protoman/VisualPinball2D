@@ -261,6 +261,22 @@ Physics::Physics(const Table& t, bool scripted)
     applySurfaces();
     linkSubways();
     buildGrid();
+    // A new ball must not be put into anything: a model of the plunger, say,
+    // would shove it down past the tip. Set it just above instead.
+    const auto blocked = [this](Vec2 at) {
+        for (const Collider& c : colliders_) {
+            if (c.zLow >= 2 * kBallRadius || c.zHigh - kLip <= 0) continue;
+            const Vec2 d = at - (c.a + (c.b - c.a) * project(at, c.a, c.b));
+            const float reach = kBallRadius + c.radius;
+            if (reach > 0 && dot(d, d) < reach * reach) return true;
+        }
+        return false;
+    };
+    if (hasPlunger_) {
+        float y = spawn_.y;
+        while (y > spawn_.y - 4 * kBallRadius && blocked({spawn_.x, y})) --y;
+        if (!blocked({spawn_.x, y})) spawn_.y = y;
+    }
     if (!scripted_) resetBall();
 }
 

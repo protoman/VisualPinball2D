@@ -23,19 +23,49 @@ endif()
 include(ExternalProject)
 set(VBS_SOURCE ${CMAKE_BINARY_DIR}/libwinevbs/src)
 set(VBS_BINARY ${CMAKE_BINARY_DIR}/libwinevbs/build)
+# The names those parts give themselves and what they make, for Windows.
+set(EXT_PLATFORM linux)
+set(VBS_KIND STATIC)
+set(VBS_SHARED OFF)
+set(VBS_STATIC ON)
+set(VBS_LIBRARY ${VBS_BINARY}/libwinevbs.a)
+set(VBS_IMPORT "")
+set(VBS_LIBRARIES "")
+set(VBS_EXPORTS "")
+if(WIN32)
+  # There it is made to be a DLL: linked in, its own HeapAlloc and the like
+  # clash with the system's.
+  set(EXT_PLATFORM win-mingw)
+  set(VBS_KIND SHARED)
+  set(VBS_SHARED ON)
+  set(VBS_STATIC OFF)
+  set(VBS_LIBRARY ${VBS_BINARY}/winevbs64.dll)
+  set(VBS_IMPORT ${VBS_BINARY}/libwinevbs64.dll.a)
+  # Without its list, only a few functions are exported, and the program would
+  # silently use Windows' own script engine and arrays instead.
+  set(VBS_EXPORTS ${VBS_SOURCE}/winevbs64.def)
+  # llvm-mingw keeps the clock it uses in its thread library.
+  set(VBS_LIBRARIES "-Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -lkernel32 -luser32 -ladvapi32 -lshell32 -lole32 -loleaut32 -luuid")
+endif()
+
 ExternalProject_Add(libwinevbs_build
   GIT_REPOSITORY https://github.com/vpinball/libwinevbs
   GIT_TAG 47d6341ecb9e6e78ee0a8bdfa22b253a111a4345
   SOURCE_DIR ${VBS_SOURCE}
   BINARY_DIR ${VBS_BINARY}
-  CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPLATFORM=linux -DARCH=x64
-             -DBUILD_SHARED=OFF -DBUILD_STATIC=ON
+  CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPLATFORM=${EXT_PLATFORM} -DARCH=x64
+             -DBUILD_SHARED=${VBS_SHARED} -DBUILD_STATIC=${VBS_STATIC}
+             "-DCMAKE_C_STANDARD_LIBRARIES=${VBS_LIBRARIES}"
+             "-DCMAKE_SHARED_LINKER_FLAGS=${VBS_EXPORTS}"
              -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} ${TOOLCHAIN_ARG}
   PATCH_COMMAND ${CMAKE_COMMAND} -DSOURCE=${VBS_SOURCE} -P ${CMAKE_SOURCE_DIR}/cmake/sandbox-vbs.cmake
-  BUILD_BYPRODUCTS ${VBS_BINARY}/libwinevbs.a
+  BUILD_BYPRODUCTS ${VBS_LIBRARY} ${VBS_IMPORT}
   INSTALL_COMMAND "")
-add_library(winevbs STATIC IMPORTED)
-set_target_properties(winevbs PROPERTIES IMPORTED_LOCATION ${VBS_BINARY}/libwinevbs.a)
+add_library(winevbs ${VBS_KIND} IMPORTED)
+set_target_properties(winevbs PROPERTIES IMPORTED_LOCATION ${VBS_LIBRARY})
+if(WIN32)
+  set_target_properties(winevbs PROPERTIES IMPORTED_IMPLIB ${VBS_IMPORT})
+endif()
 add_dependencies(winevbs libwinevbs_build)
 
 # PinMAME runs the ROM of machines that have one. It is large and takes a while
@@ -57,20 +87,31 @@ if(VXPINBALL_PINMAME)
     # Its vector code asks for ARMv8 instructions on an ARMv8 core such as the Pi 3's.
     set(PINMAME_FLAGS "-mfpu=neon-fp-armv8")
   endif()
+  set(PINMAME_LIBRARY ${PINMAME_BINARY}/libpinmame.so)
+  set(PINMAME_IMPORT "")
+  if(WIN32)
+    set(PINMAME_LIBRARY ${PINMAME_BINARY}/pinmame64.dll)
+    set(PINMAME_IMPORT ${PINMAME_BINARY}/pinmame64.dll.a)
+    # It has its own __builtin_ctz for old MinGW, which newer compilers refuse.
+    set(PINMAME_FLAGS "-D__builtin_ctz=__builtin_ctz -I${CMAKE_SOURCE_DIR}/cmake/windows/case")
+  endif()
   ExternalProject_Add(pinmame_build
     URL https://github.com/vpinball/pinmame/archive/${PINMAME_SHA}.tar.gz
     SOURCE_DIR ${PINMAME_SOURCE}
     BINARY_DIR ${PINMAME_BINARY}
     PATCH_COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/cmake/libpinmame/CMakeLists.txt <SOURCE_DIR>/CMakeLists.txt
-    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPLATFORM=linux -DARCH=${PINMAME_ARCH} -DBUILD_STATIC=OFF
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPLATFORM=${EXT_PLATFORM} -DARCH=${PINMAME_ARCH} -DBUILD_STATIC=OFF
                -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} ${TOOLCHAIN_ARG}
                "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS} ${PINMAME_FLAGS}"
                "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS} ${PINMAME_FLAGS}"
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target pinmame_shared --parallel
-    BUILD_BYPRODUCTS ${PINMAME_BINARY}/libpinmame.so
+    BUILD_BYPRODUCTS ${PINMAME_LIBRARY} ${PINMAME_IMPORT}
     INSTALL_COMMAND "")
   add_library(pinmame SHARED IMPORTED)
-  set_target_properties(pinmame PROPERTIES IMPORTED_LOCATION ${PINMAME_BINARY}/libpinmame.so)
+  set_target_properties(pinmame PROPERTIES IMPORTED_LOCATION ${PINMAME_LIBRARY})
+  if(WIN32)
+    set_target_properties(pinmame PROPERTIES IMPORTED_IMPLIB ${PINMAME_IMPORT})
+  endif()
   add_dependencies(rom pinmame_build)
   target_include_directories(rom SYSTEM PRIVATE ${PINMAME_SOURCE}/src/libpinmame)
   target_compile_definitions(rom PRIVATE VXPINBALL_PINMAME)
@@ -92,7 +133,10 @@ target_compile_options(game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(game PUBLIC core rom PRIVATE winevbs m)
 
 add_executable(vxpinball src/main.cpp src/view.cpp src/moment.cpp src/scene.cpp src/audio.cpp src/backglass.cpp src/dmd.cpp)
-if(CMAKE_CROSSCOMPILING)
+if(WIN32)
+    enable_language(RC)
+    target_sources(vxpinball PRIVATE cmake/windows/app.rc)
+elseif(CMAKE_CROSSCOMPILING)
     # So that the crash report in the log can name the functions.
     target_compile_options(vxpinball PRIVATE -funwind-tables)
     add_compile_options(-funwind-tables)

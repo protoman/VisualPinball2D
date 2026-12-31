@@ -21,7 +21,7 @@
 #include "table.hpp"
 
 struct Mix_Chunk;
-struct _Mix_Music;
+#include <SDL_mixer.h>  // the name of its music type differs between versions
 struct SDL_Thread;
 struct SDL_semaphore;
 
@@ -79,7 +79,7 @@ private:
     std::mutex lock_;  // the voices are read on the audio thread
     std::mt19937 random_{std::random_device{}()};
     std::string directory_;
-    _Mix_Music* music_ = nullptr;
+    Mix_Music* music_ = nullptr;
     float musicScale_ = 1;  // the script's MusicVolume
     float trackVolume_ = 1;
     float effectsLevel_ = 1, musicLevel_ = 1;

@@ -736,6 +736,37 @@ std::vector<fs::path> findTables(const fs::path& folder) {
     return found;
 }
 
+// Says why the program started again, and waits to be told it was read. The
+// guard cannot say it itself: with no memory left, drawing may freeze the
+// machine, so it leaves at once and this is shown by the next start.
+void warnMemory(SDL_Renderer* renderer, const std::string& doing, Gamepads& pads) {
+    const std::vector<std::string> lines{"THAT TABLE NEEDS MORE",
+                                         "MEMORY THAN IS FREE.",
+                                         "",
+                                         "IT WAS CLOSED TO KEEP",
+                                         "THE SYSTEM RUNNING.",
+                                         "",
+                                         "STOPPED WHILE:",
+                                         doing};
+    const Uint32 shown = SDL_GetTicks();
+    while (true) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) return;
+            const bool pressed = (e.type == SDL_KEYDOWN && !e.key.repeat) || e.type == SDL_JOYBUTTONDOWN ||
+                                 (e.type == SDL_JOYHATMOTION && e.jhat.value != SDL_HAT_CENTERED);
+            pads.translate(e);  // opens controllers as they are found
+            // Not one held since before there was anything to read.
+            if (pressed && SDL_GetTicks() - shown > 500) return;
+        }
+        screen::begin(renderer);
+        drawMenu(renderer, "NOT ENOUGH MEMORY", lines, -1, "PRESS ANY BUTTON", false);
+        screen::end(renderer);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(20);
+    }
+}
+
 // The table chooser. Returns the chosen index, or -1 to quit.
 int choose(SDL_Renderer* renderer, const std::vector<fs::path>& tables, int selected, const std::string& message,
            const Options& options, Settings& settings, Gamepads& pads) {
@@ -809,6 +840,16 @@ int main(int argc, char** argv) {
     }
 
     std::error_code error;
+#ifdef _WIN32
+    // Started without a table, from a shortcut perhaps: the folders beside the
+    // program are meant.
+    if (path.empty()) {
+        if (char* base = SDL_GetBasePath()) {
+            fs::current_path(base, error);
+            SDL_free(base);
+        }
+    }
+#endif
     const bool menu = path.empty() || fs::is_directory(path, error);
     std::vector<fs::path> tables;
     if (menu) tables = findTables(path.empty() ? "tables" : path);
@@ -887,7 +928,11 @@ int main(int argc, char** argv) {
             logfile::open(folder);
             SDL_free(folder);
         }
-        if (!logfile::lastFailure().empty()) message = "NOT ENOUGH MEMORY FOR THAT TABLE";
+        const std::string failure = logfile::lastFailure();
+        if (!failure.empty()) {
+            message = "NOT ENOUGH MEMORY FOR THAT TABLE";
+            warnMemory(renderer, failure, pads);
+        }
         SDL_RendererInfo info{};
         SDL_GetRendererInfo(renderer, &info);
         int w = 0, h = 0;

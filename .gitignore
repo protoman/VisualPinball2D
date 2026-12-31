@@ -10,3 +10,6 @@ backglass/
 *.vpx
 *.zip
 *.nv
+build-linux/
+dist/
+build-win/
