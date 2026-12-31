@@ -1,0 +1,14 @@
+<?xml version="1.0" ?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception -->
+<systemList>
+  <system uuid="7b0e5c8e-5a3f-4a57-9a1c-2f4f6f0d9b31" name="vxpinball" fullname="VXPinball">
+    <descriptor path="%ROOT%/ports/VXPinball" theme="vxpinball" extensions=".vxp" extension.types="*=file" icon="$F2f9" downloader="0" port="1" readonly="0"/>
+    <scraper screenscraper="0"/>
+    <properties type="port" pad="mandatory" keyboard="optional" mouse="no" lightgun="no" releasedate="2026-12" manufacturer="port" retroachievements="0" crt.multiresolution="0" crt.multiregion="0" ignoredfiles=""/>
+    <emulatorList>
+      <emulator name="vxpinball">
+        <core name="vxpinball" priority="1" extensions=".vxp" netplay="0" softpatching="0" compatibility="high" speed="high" crt.available="0" video.backend="default"/>
+      </emulator>
+    </emulatorList>
+  </system>
+</systemList>

@@ -120,6 +120,7 @@ public:
     float plungerDrawnPull(float held) const { return std::max(pull_, held); }
     Vec2 plungerDrawn(float held) const { return {plunger_.x, plunger_.y + std::max(pull_, held) * travel_}; }
     float plungerWidth() const { return plungerWidth_; }
+    float plungerTravel() const { return travel_; }  // of the tip, when pulled all the way
     float momentum() const { return momentum_; }
     void setMomentum(float value) { momentum_ = value; }
     float pullSpeed() const { return pullSpeed_; }
@@ -159,6 +160,12 @@ private:
         float lowest = 0;
         float startWidth, endWidth;
         int item;
+        // Boxes round the whole path and round every few segments of it, so that
+        // those far from a ball need not be measured.
+        struct Box { Vec2 lo, hi; };
+        static constexpr size_t kRun = 8;
+        Box box;
+        std::vector<Box> runs;
     };
     // Where a point is relative to a ramp.
     struct OnRamp {

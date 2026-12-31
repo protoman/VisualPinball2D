@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
 // The fixed artwork of a table as flat, textured triangles seen from above.
 #pragma once
+#include <array>
 #include <SDL.h>
 #include <string>
 #include <vector>
@@ -20,6 +21,8 @@ struct Shape {
     std::vector<SDL_Vertex> vertices;  // positions in table units
     std::vector<int> indices;
     mutable SDL_FRect box{0, 0, -1, -1};  // where it is drawn, once the view has measured it
+    mutable std::vector<std::array<int, 3>> rim;  // its outline, once the view has found it
+    mutable bool rimmed = false;
 };
 
 // Sorted bottom to top.

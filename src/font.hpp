@@ -4,6 +4,7 @@
 #include <SDL.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 inline const uint8_t* glyph(char c) {
     static const uint8_t digits[10][7] = {
@@ -45,13 +46,14 @@ inline const uint8_t* glyph(char c) {
 // Draws one line with its top left corner at (x, y) in the current draw colour.
 // A character is 6 dots wide and 7 high.
 inline void drawText(SDL_Renderer* renderer, const std::string& text, float x, float y, float dot) {
+    std::vector<SDL_FRect> cells;  // drawn at once, which costs far less
     for (size_t i = 0; i < text.size(); ++i, x += 6 * dot) {
         const uint8_t* rows = glyph(text[i]);
         for (int row = 0; row < 7; ++row)
             for (int column = 0; column < 5; ++column)
                 if (rows[row] & (16 >> column)) {
-                    const SDL_FRect cell{x + float(column) * dot, y + float(row) * dot, dot, dot};
-                    SDL_RenderFillRectF(renderer, &cell);
+                    cells.push_back({x + float(column) * dot, y + float(row) * dot, dot, dot});
                 }
     }
+    if (!cells.empty()) SDL_RenderFillRectsF(renderer, cells.data(), int(cells.size()));
 }

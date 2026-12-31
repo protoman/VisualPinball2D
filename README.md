@@ -24,6 +24,18 @@ The first build downloads libwinevbs, the VBScript engine, and PinMAME, which
 takes a while (`-DVXPINBALL_PINMAME=OFF` leaves PinMAME out). `--noscript` ignores
 the table script.
 
+## Raspberry Pi with Recalbox
+
+Tried on a Raspberry Pi 3B with Recalbox 10.1.2 (32-bit). Docker does the cross
+build, and the installer copies it over SSH and adds VXPinball under Ports:
+
+    tools/build-pi.sh --target vxpinball
+    tools/install-pi.sh recalbox.local tables/example.vpx
+
+More tables go in the share folder `vxpinball/tables`. Restart the Pi, or
+EmulationStation, to see the menu entry. Large tables load more slowly, and
+those that would not fit in memory load with smaller pictures and plainer sound.
+
 ## Tables with a ROM
 
 Some tables run the program of the real machine under PinMAME. Put its ROM set,
@@ -73,13 +85,20 @@ zoom, full screen, volume, lighting, the backglass, where the display goes, tate
 mode, the table's own options, choosing another table and quitting. The table list
 has an entry to quit.
 
-The first run asks which button or key does each thing. First hold a button or
-key for two seconds on what you play with; hold one on another controller or
-the keyboard to add it. Only those are listened to, and keys, buttons, d-pads,
-sticks and triggers may be mixed. `MENU` passes over the optional ones, `Esc`
-or holding a controller button for two seconds, leaves things as they were,
-and `Delete` restores the defaults. `SET UP CONTROLS` in the menus asks again.
-The defaults below hold for whatever was not chosen.
+The first run asks which button or key does each thing. Hold one for two
+seconds to start; then keys, and the buttons, d-pads, sticks and triggers of
+any controller, may be mixed. A stick or trigger counts only on a controller
+that has had a button used. `MENU` passes over the optional ones. `Esc`, or
+holding a button for two seconds, leaves things as they were, and `Delete`
+restores the defaults. `SET UP CONTROLS` in the menus asks again. The defaults
+below hold for whatever was not chosen.
+
+Pictures are loaded at a size to suit the screen: smaller on one of up to 800
+lines, which saves memory. A table that
+would not fit in memory is loaded one size down again, with its sounds at
+11 kHz; `VXPINBALL_TIGHT=1` or `0` forces that on or off. A log, `vxpinball.log` beside the settings, records
+loading, memory and frame rate; the program leaves, rather than let a machine
+without swap run out of memory.
 
 On a gamepad: shoulders are the flippers, `A` or d-pad down the plunger, d-pad
 left, right and up nudge, `X` coin, `Y` start, `Start` the menu, and `Select`

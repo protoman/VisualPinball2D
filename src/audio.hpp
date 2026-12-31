@@ -3,9 +3,15 @@
 //
 // Sound effects are mixed here, because scripts change their pitch while they
 // play and SDL_mixer cannot. SDL_mixer still decodes them and plays the music.
+//
+// Unpacked, a table's sounds can be larger than all its pictures. A small machine
+// keeps them at half the rate and only so much of them: the short ones from the
+// start, the others unpacked in the background when asked for, and the least
+// used dropped.
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <random>
@@ -16,10 +22,12 @@
 
 struct Mix_Chunk;
 struct _Mix_Music;
+struct SDL_Thread;
+struct SDL_semaphore;
 
 class Audio {
 public:
-    explicit Audio(const Table& table);
+    Audio(const Table& table, bool tight);  // tight: at a quarter of the rate
     ~Audio();
     Audio(const Audio&) = delete;
     Audio& operator=(const Audio&) = delete;
@@ -34,8 +42,11 @@ public:
 private:
     static constexpr size_t kVoices = 32;
     struct Sound {
-        Mix_Chunk* chunk = nullptr;
+        const std::vector<uint8_t>* file = nullptr;  // the table's, packed
+        Mix_Chunk* chunk = nullptr;                  // unpacked, while kept
         float rate = 44100;  // as recorded; pitch is given in Hz of this
+        uint64_t used = 0;   // when last asked for
+        bool asked = false;  // being unpacked in the background
     };
     struct Voice {
         const Sound* sound = nullptr;  // null if free
@@ -46,10 +57,24 @@ private:
         float left = 1, right = 1;
     };
     static void mix(void* audio, uint8_t* stream, int bytes);
+    static int unpack(void* audio);
+    void start(const SoundRequest& r, Sound& sound);
+    void keep(Sound& sound, Mix_Chunk* chunk);
+    void collect();  // what was unpacked, and the plays that waited for it
     void playMusic(const SoundRequest& r);
 
     bool open_ = false;
     std::map<std::string, Sound> sounds_;
+    size_t budget_ = 0, held_ = 0;  // bytes of unpacked sound; no budget: all of it
+    int halvings_ = 0;              // of the rate they are kept at
+    uint64_t clock_ = 0;            // counts the askings, to find the least used
+    std::vector<SoundRequest> waiting_;                 // for their sound
+    std::deque<Sound*> wanted_;                         // for the thread
+    std::vector<std::pair<Sound*, Mix_Chunk*>> ready_;  // from the thread
+    std::mutex queue_;                                  // guards those two
+    SDL_semaphore* work_ = nullptr;
+    SDL_Thread* thread_ = nullptr;
+    bool leaving_ = false;
     std::vector<Voice> voices_{kVoices};
     std::mutex lock_;  // the voices are read on the audio thread
     std::mt19937 random_{std::random_device{}()};

@@ -136,17 +136,18 @@ private:
     std::set<Source> held_;
 };
 
-// Asks for each action's button in turn. As EmulationStation does, it listens
-// only to a controller, or the keyboard, once a button on it was held: an axis
-// that drifts on something else then says nothing.
+// Asks for each action's button in turn. As EmulationStation does, it starts
+// when a button or key is held. From then on the buttons and keys of any device
+// count, as controls may be spread over several, but an axis only on a device
+// that has had a button used: one that drifts elsewhere says nothing.
 class Setup {
 public:
-    static constexpr Uint32 kHold = 2000;     // ms: to join, or to leave
-    static constexpr Uint32 kAxisHold = 400;  // an axis has to stay pushed
+    static constexpr Uint32 kHold = 2000;     // ms: to start, or to leave
+    static constexpr Uint32 kAxisHold = 150;  // an axis has to stay pushed
     Controls chosen;
     size_t at = 0;
     bool leave = false;            // the player wants out
-    std::set<std::string> joined;  // the devices listened to
+    std::set<std::string> joined;  // the devices used; none until the start
     bool done() const { return at >= actions().size(); }
 
     void input(const Source& s, bool down, Uint32 now) {
@@ -154,16 +155,21 @@ public:
             since_.erase(s);
             return;
         }
-        const bool heard = joined.count(s.device) != 0;
-        if (!heard && s.kind == 'a') return;  // only a button or key joins
-        if (heard && s.kind != 'a') press(s);
+        if (s.kind == 'a') {
+            if (joined.count(s.device)) since_[s] = now;
+            return;
+        }
+        if (!joined.empty()) {
+            joined.insert(s.device);
+            press(s);
+        }
         since_[s] = now;
     }
     void tick(Uint32 now) {
         for (auto it = since_.begin(); it != since_.end();) {
             const Source s = it->first;
             const Uint32 held = now - it->second;
-            if (!joined.count(s.device)) {
+            if (joined.empty()) {
                 if (held >= kHold) {
                     joined.insert(s.device);
                     it = since_.erase(it);
@@ -181,11 +187,11 @@ public:
             ++it;
         }
     }
-    // How far along the hold that would join a device is, from 0 to 1.
+    // How far along the hold that starts it is, from 0 to 1.
     float joining(Uint32 now) const {
         float most = 0;
         for (const auto& [s, when] : since_)
-            if (!joined.count(s.device)) most = std::max(most, std::min(1.f, float(now - when) / kHold));
+            if (joined.empty()) most = std::max(most, std::min(1.f, float(now - when) / kHold));
         return most;
     }
 

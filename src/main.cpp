@@ -17,9 +17,11 @@
 #include "font.hpp"
 #include "game.hpp"
 #include "gamepad.hpp"
+#include "log.hpp"
 #include "rom.hpp"
 #include "screen.hpp"
 #include "table.hpp"
+#include "runner.hpp"
 #include "view.hpp"
 
 namespace {
@@ -51,6 +53,8 @@ bool saveScreenshot(SDL_Renderer* renderer, const std::string& path) {
 // Shown while a table is read and prepared, which can take several seconds.
 void loading(SDL_Renderer* renderer, const std::string& name, const char* stage, int step) {
     constexpr int kSteps = 3;
+    logfile::stage = std::string(stage) + " " + name;
+    logfile::line("%s", logfile::stage.c_str());
     SDL_PumpEvents();  // or the desktop may think the program has hung
     int w = 0, h = 0;
     screen::begin(renderer);
@@ -284,10 +288,10 @@ void drawMenu(SDL_Renderer* renderer, const std::string& title, const std::vecto
     line(footer, float(h) - row);
 }
 
-// Asks for a button or key for each action. First one is held on the controller,
-// or the keyboard, to be set up; holding one on another adds that too. Escape,
-// or holding a button of one already added, leaves things as they were, and
-// Delete restores what the program came with. False if the window was closed.
+// Asks for a button or key for each action, once one is held to start; those of
+// any controller, or the keyboard, then count. Escape, or holding a button or
+// key, leaves things as they were, and Delete restores what the program came
+// with. False if the window was closed.
 bool setUpControls(SDL_Renderer* renderer, Settings& settings, Gamepads& pads, const std::string& screenshot = {}) {
     Setup setup;
     const auto finish = [&] {
@@ -307,7 +311,11 @@ bool setUpControls(SDL_Renderer* renderer, Settings& settings, Gamepads& pads, c
             if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_DELETE) return pads.controls = {}, finish();
             if (key && !e.key.repeat)
                 setup.input(Controls::key(e.key.keysym.sym), e.type == SDL_KEYDOWN, SDL_GetTicks());
-            for (const auto& [source, down] : pads.read(e)) setup.input(source, down, SDL_GetTicks());
+            for (const auto& [source, down] : pads.read(e)) {
+                logfile::line("setup: %s %c%d way %d %s, asking %s", source.device.c_str(), source.kind, source.index,
+                              source.way, down ? "down" : "up", setup.joined.empty() ? "to start" : actions()[setup.at].name);
+                setup.input(source, down, SDL_GetTicks());
+            }
         }
         setup.tick(SDL_GetTicks());
         if (setup.leave) return finish();
@@ -327,7 +335,7 @@ bool setUpControls(SDL_Renderer* renderer, Settings& settings, Gamepads& pads, c
         if (setup.joined.empty()) {
             SDL_SetRenderDrawColor(renderer, 210, 210, 220, 255);
             line("HOLD A BUTTON OR KEY", middle - 30 * dot);
-            line("ON WHAT YOU PLAY WITH", middle - 16 * dot);
+            line("TO START", middle - 16 * dot);
             const SDL_FRect frame{float(w) * 0.2f, middle + 6 * dot, float(w) * 0.6f, 6 * dot};
             SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
             SDL_RenderDrawRectF(renderer, &frame);
@@ -343,9 +351,8 @@ bool setUpControls(SDL_Renderer* renderer, Settings& settings, Gamepads& pads, c
             SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
             line(std::to_string(setup.at + 1) + " OF " + std::to_string(actions().size()), middle + 6 * dot);
             if (!action.needed) line("PRESS MENU TO SKIP IT", middle + 26 * dot);
-            line("TO ADD A SECOND CONTROLLER", float(h) - 94 * dot);
-            line("HOLD ONE OF ITS BUTTONS", float(h) - 80 * dot);
-            line("HOLD A BUTTON OF THIS ONE", float(h) - 60 * dot);
+            line("ANY CONTROLLER MAY BE USED", float(h) - 80 * dot);
+            line("HOLD A BUTTON", float(h) - 60 * dot);
             line("TO LEAVE AS IT IS", float(h) - 46 * dot);
         }
         SDL_SetRenderDrawColor(renderer, 130, 130, 145, 255);
@@ -460,7 +467,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
     if (settings.backglass) view.showBackglass(panel.get());
     view.setSideDisplay(settings.beside);
     std::unique_ptr<Audio> audio;
-    if (!options.mute && options.screenshot.empty()) audio = std::make_unique<Audio>(table);
+    if (!options.mute && options.screenshot.empty()) audio = std::make_unique<Audio>(table, view.tight());
     loading(renderer, name, "STARTING TABLE SCRIPT", 3);
     if (audio) audio->setVolume(settings.sound / 10.f, settings.music / 10.f);
     const std::string saveFile = options.saves.empty() ? std::string() : options.saves + name + ".sav";
@@ -478,6 +485,8 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
         const Uint64 shown = SDL_GetTicks64() - since;
         if (shown < 700) SDL_Delay(Uint32(700 - shown));
     };
+    Moment moment;
+    Runner runner;
     const Uint64 frequency = SDL_GetPerformanceFrequency();
     Uint64 last = SDL_GetPerformanceCounter();
     double pending = 0;
@@ -503,6 +512,11 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
     // A remembered zoom sets the window's width; otherwise the width sets the settings.
     if (settings.file.empty()) settings.read(renderer, view);
     else settings.fit(renderer, view);
+    logfile::line("table ready%s", game->romRunning() ? ", ROM running" : "");
+    logfile::stage = "playing " + name;
+    Uint64 reported = SDL_GetTicks64(), began = reported;
+    int frames = 0;
+    Uint64 inGame = 0, inDraw = 0, inShow = 0;  // where the frames' time goes
     bool outlines = false;
     bool enterTaken = false;  // Enter went to Alt+Enter, so its release does too
     bool zooming[2] = {false, false};  // Down and Up, while used to zoom
@@ -655,10 +669,12 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
 
         // Fixed 1 ms steps; after a stall, drop time instead of fast-forwarding.
         const Uint64 now = SDL_GetPerformanceCounter();
-        pending = std::min(pending + double(now - last) / double(frequency), 0.05);
+        // Up to a tenth of a second is made up, so that a slow machine still plays
+        // at the right speed down to 10 frames a second.
+        pending = std::min(pending + double(now - last) / double(frequency), 0.1);
         last = now;
         if (paused) pending = 0;
-        for (; pending >= Physics::kStep; pending -= Physics::kStep) game->step();
+        // What is drawn is the game as it stands now; it goes on meanwhile.
         const auto sounds = game->takeSounds();
         if (audio) {
             audio->play(sounds);
@@ -666,7 +682,28 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
         }
         view.setZoom(settings.level);
         screen::begin(renderer);
-        view.draw(*game, outlines);
+        const Uint64 drawing = SDL_GetPerformanceCounter();
+        moment.capture(*game, table);
+        int steps = 0;
+        for (; pending >= Physics::kStep; pending -= Physics::kStep) ++steps;
+        if (!paused) game->frame();
+        runner.start(*game, steps);
+        view.draw(moment, outlines);
+        SDL_RenderFlush(renderer);
+        inDraw += SDL_GetPerformanceCounter() - drawing;
+        inGame += runner.wait();
+        // How it runs: often at first, when trouble shows, then now and then.
+        ++frames;
+        const Uint64 running = SDL_GetTicks64();
+        if (running - reported >= (running - began < 60000 ? 2000u : 30000u)) {
+            const auto each = [&](Uint64 spent) { return double(spent) * 1000 / double(frequency) / frames; };
+            logfile::line("%.1f frames a second; ms a frame: game %.1f, drawing %.1f, showing %.1f; zoom %.0f%%",
+                          frames * 1000.0 / double(running - reported), each(inGame), each(inDraw), each(inShow),
+                          double(settings.level) * 100);
+            reported = running;
+            frames = 0;
+            inGame = inDraw = inShow = 0;
+        }
         if (paused && optionRow < 0)
             drawMenu(renderer, "PAUSED", pauseEntries(settings, Settings::full(window), hasGlass, game->options().size()), entry,
                      "UP/DOWN  LEFT/RIGHT  ENTER  ESC", true);
@@ -676,12 +713,14 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
             rows.push_back("BACK");
             drawMenu(renderer, "TABLE OPTIONS", rows, optionRow, "LEFT/RIGHT CHANGES  ESC BACK", true);
         }
+        const Uint64 showing = SDL_GetPerformanceCounter();
         screen::end(renderer);
         if (!options.screenshot.empty()) {
             saveScreenshot(renderer, options.screenshot);
             return false;
         }
         SDL_RenderPresent(renderer);
+        inShow += SDL_GetPerformanceCounter() - showing;
     }
 }
 
@@ -796,6 +835,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    SDL_ShowCursor(SDL_DISABLE);  // nothing here is pointed at
     SDL_Window* window = SDL_CreateWindow("VXPinball", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width,
                                           height, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC) : nullptr;
@@ -842,6 +882,19 @@ int main(int argc, char** argv) {
     if (settings.fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
     settings.fullscreen = settings.fullscreen || fullscreen;
     std::string message;
+    if (options.screenshot.empty()) {
+        if (char* folder = SDL_GetPrefPath("VXPinball", "VXPinball")) {
+            logfile::open(folder);
+            SDL_free(folder);
+        }
+        if (!logfile::lastFailure().empty()) message = "NOT ENOUGH MEMORY FOR THAT TABLE";
+        SDL_RendererInfo info{};
+        SDL_GetRendererInfo(renderer, &info);
+        int w = 0, h = 0;
+        SDL_GetRendererOutputSize(renderer, &w, &h);
+        logfile::line("video %s, renderer %s, %dx%d, textures to %dx%d, %d joysticks", SDL_GetCurrentVideoDriver(),
+                      info.name, w, h, info.max_texture_width, info.max_texture_height, SDL_NumJoysticks());
+    }
     bool again = true;
     if (options.setup) {
         setUpControls(renderer, settings, pads, options.screenshot);
@@ -880,6 +933,7 @@ int main(int argc, char** argv) {
         message = load(tables[size_t(chosen)], table);
         if (message.empty()) again = play(renderer, table, tables[size_t(chosen)], name, options, settings, pads);
     }
+    logfile::line("leaving normally");
     settings.save();
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

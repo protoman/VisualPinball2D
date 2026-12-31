@@ -1433,6 +1433,9 @@ struct Game::Script : public IActiveScriptSite {
     std::vector<TableOption> options;                      // what the table offers
     std::vector<size_t> lamps;                             // the elements that are lamps
     long now = 0;
+    // Whether frames are being announced, and one is due its timers. Where none
+    // are, as in tests, a frame is taken to be 16 ms.
+    bool paced = false, frameDue = false;
 
     Script(const Table& t, Physics& p) : table(t), physics(p) {}
     ~Script() {
@@ -2202,10 +2205,13 @@ struct Game::Script : public IActiveScriptSite {
         for (size_t i = 0; i < elements.size(); ++i) {
             Element& e = *elements[i];
             if (!e.timerEnabled || now < e.due) continue;
-            // An interval below 1 means once per displayed frame.
-            e.due = now + (e.interval > 0 ? e.interval : 16);
+            // -1 means once per displayed frame: on a slow machine that is far
+            // fewer times than every 16 ms, and these are often the costly ones.
+            if (e.interval == -1 && paced && !frameDue) continue;
+            e.due = now + (e.interval > 0 ? e.interval : e.interval == -1 && paced ? 10 : 16);
             fire(table.items[i].name + "_Timer");
         }
+        frameDue = false;
     }
 };
 
@@ -2750,6 +2756,10 @@ void Game::pose(Item& item, int index) const {
     item.z = p[11];
     for (int i = 0; i < 3; ++i) item.size[i] = p[12 + i];
 }
+void Game::frame() {
+    if (script_) script_->paced = script_->frameDue = true;
+}
+
 float Game::launchPull() const {
     return launchSince_ < 0 ? 0.f : std::min(1.f, float(stepped_ - launchSince_) / 800.f);
 }

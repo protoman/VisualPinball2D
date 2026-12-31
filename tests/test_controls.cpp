@@ -61,10 +61,14 @@ int main(int, char** argv) {
     CHECK(setup.joined.empty() && setup.at == 0 && !setup.leave);
     hold(at("pad#0", 0));
     CHECK(setup.joined.count("pad#0") && setup.at == 0);  // the hold only joins
-    tap(at("pad#1", 2));
-    CHECK(setup.at == 0);  // another has to join first
-    tap(at("pad#0", 4));   // left flipper
-    tap(at("pad#0", 4));   // taken: not twice
+    const Source other{"pad#1", 'a', 1, 1};
+    setup.input(other, true, now);  // an unused controller's axis says nothing
+    setup.tick(now += 5000);
+    setup.input(other, false, now);
+    CHECK(setup.at == 0);
+    tap(at("pad#1", 2));  // left flipper, on another controller than the start
+    CHECK(setup.at == 1 && setup.joined.count("pad#1"));
+    tap(at("pad#1", 2));   // taken: not twice
     CHECK(setup.at == 1);
     // An axis of a joined one counts only if it stays.
     const Source trigger{"pad#0", 'a', 2, 1};
@@ -78,9 +82,7 @@ int main(int, char** argv) {
     tap(at("pad#0", 9));  // menu
     tap(at("pad#0", 9));  // a needed one is not passed over
     CHECK(setup.at == 4);
-    hold(at("pad#1", 7));
-    tap(at("pad#1", 0));  // start, on a second joystick
-    hold(Controls::key(SDLK_q));
+    tap(at("pad#1", 0));  // start, on the second joystick
     tap(Controls::key(SDLK_c));  // coin, on the keyboard
     CHECK(!setup.leave);
     while (!setup.done()) tap(at("pad#0", 9));  // menu passes over the rest

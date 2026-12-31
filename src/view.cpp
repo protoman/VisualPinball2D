@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
 #include "view.hpp"
+#include "log.hpp"
 #include "screen.hpp"
 #include "rom.hpp"
 #include <map>
@@ -13,9 +14,52 @@
 namespace {
 constexpr float kDegrees = 3.14159265f / 180.f;
 // The Pi 3 GPU cannot take textures larger than 2048; half of that also saves RAM.
+// Below this a ball counts as on the playfield, and what is higher than this
+// is taken to be over such a ball.
+constexpr float kOnFloor = 3;
+constexpr float kOverBall = 1.2f * Physics::kBallRadius;
 constexpr int kMaxTexture = 1024;
 constexpr int kPlayfieldTexture = 2048;  // stays sharp when zoomed in
 constexpr int kAtlasTexture = 4096;
+// A screen of 720 lines or so shows no more than these.
+constexpr int kSmallScreen = 800;
+constexpr int kSmallPlayfield = 1280;
+constexpr int kSmallAtlas = 2048;
+
+// The largest side a picture is worth loading with on this screen. A table that
+// would not fit in memory has them one size down: a 1080p screen those of a
+// 720p one, and a 720p screen those of a 480p one.
+int detail(SDL_Renderer* renderer, int wanted, bool tight) {
+    int w = 0, h = 0;
+    const bool small = SDL_GetRendererOutputSize(renderer, &w, &h) == 0 && std::min(w, h) <= kSmallScreen;
+    if (!small && !tight) return wanted;
+    const int fit = std::min(wanted, wanted > kPlayfieldTexture ? kSmallAtlas : kSmallPlayfield);
+    return small && tight ? fit * 2 / 3 : fit;
+}
+
+// The width and height of a picture, from its header alone.
+SDL_Point pictureSize(const std::vector<uint8_t>& d) {
+    const auto byte = [&](size_t i) { return i < d.size() ? int(d[i]) : 0; };
+    const auto big = [&](size_t i, int n) { int v = 0; for (int k = 0; k < n; ++k) v = v << 8 | byte(i + size_t(k)); return v; };
+    const auto little = [&](size_t i, int n) { int v = 0; for (int k = n - 1; k >= 0; --k) v = v << 8 | byte(i + size_t(k)); return v; };
+    const auto is = [&](size_t at, const char* what) { return d.size() >= at + 4 && !std::memcmp(d.data() + at, what, 4); };
+    if (is(0, "\x89PNG")) return {big(16, 4), big(20, 4)};
+    if (is(8, "WEBP")) {
+        if (is(12, "VP8X")) return {little(24, 3) + 1, little(27, 3) + 1};
+        if (is(12, "VP8L")) return {(little(21, 4) & 0x3fff) + 1, (little(21, 4) >> 14 & 0x3fff) + 1};
+        return {little(26, 2) & 0x3fff, little(28, 2) & 0x3fff};
+    }
+    if (byte(0) == 'B' && byte(1) == 'M') return {little(18, 4), std::abs(little(22, 4))};
+    if (byte(0) == 0xff && byte(1) == 0xd8)
+        for (size_t i = 2; i + 9 < d.size();) {
+            const int marker = byte(i + 1);
+            if (byte(i) != 0xff) ++i;
+            else if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc)
+                return {big(i + 7, 2), big(i + 5, 2)};
+            else i += 2 + size_t(marker >= 0xd0 && marker <= 0xd9 ? 0 : big(i + 2, 2));
+        }
+    return {2048, 2048};
+}
 constexpr float kCachedPixels = 8e6f;    // of each cached layer
 // The tilt shortens the table's length and lifts whatever stands above it.
 constexpr float kTilt = 0.86f, kLift = 0.5f;
@@ -25,23 +69,64 @@ Vec2 polar(Vec2 c, float degrees, float r) {  // 0 = up, clockwise
     return {c.x + std::sin(degrees * kDegrees) * r, c.y - std::cos(degrees * kDegrees) * r};
 }
 
+// A smaller copy, each pixel the average of those it covers. It reads a row at a
+// time: a full-size copy of a large picture can be more than a small machine has.
+SDL_Surface* shrink(SDL_Surface* from, int w, int h) {
+    SDL_Surface* to = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!to) return nullptr;
+    std::vector<uint32_t> row(static_cast<size_t>(from->w));
+    std::vector<uint64_t> sum(static_cast<size_t>(w) * 5);  // red, green, blue by alpha, alpha, pixels
+    for (int y = 0, sy = 0; y < h; ++y) {
+        std::fill(sum.begin(), sum.end(), 0);
+        for (const int end = int(int64_t(y + 1) * from->h / h); sy < end; ++sy) {
+            SDL_ConvertPixels(from->w, 1, from->format->format,
+                              static_cast<const uint8_t*>(from->pixels) + sy * from->pitch, from->pitch,
+                              SDL_PIXELFORMAT_ARGB8888, row.data(), from->w * 4);
+            for (int x = 0; x < from->w; ++x) {
+                const uint32_t p = row[size_t(x)], a = p >> 24;
+                uint64_t* s = &sum[size_t(int64_t(x) * w / from->w) * 5];
+                s[0] += ((p >> 16) & 255) * a;
+                s[1] += ((p >> 8) & 255) * a;
+                s[2] += (p & 255) * a;
+                s[3] += a;
+                s[4] += 1;
+            }
+        }
+        uint32_t* out = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(to->pixels) + y * to->pitch);
+        for (int x = 0; x < w; ++x) {
+            const uint64_t* s = &sum[size_t(x) * 5];
+            const uint64_t a = s[3];
+            out[x] = !a ? 0
+                        : uint32_t(a / s[4]) << 24 | uint32_t(s[0] / a) << 16 | uint32_t(s[1] / a) << 8 |
+                              uint32_t(s[2] / a);
+        }
+    }
+    return to;
+}
+
 SDL_Texture* loadTexture(SDL_Renderer* renderer, const std::vector<uint8_t>& file, int limit,
                          float gamma = 1) {
     if (file.empty()) return nullptr;
     SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(file.data(), int(file.size())), 1);
     if (!raw) { SDL_Log("playfield image: %s", IMG_GetError()); return nullptr; }
-    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
-    SDL_FreeSurface(raw);
-    if (!rgba) return nullptr;
-    const float k = std::min(1.f, float(limit) / std::max(rgba->w, rgba->h));
-    if (k < 1.f) {
-        SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(
-            0, std::max(1, int(rgba->w * k)), std::max(1, int(rgba->h * k)), 32, SDL_PIXELFORMAT_ARGB8888);
-        if (small) SDL_SoftStretchLinear(rgba, nullptr, small, nullptr);
-        SDL_FreeSurface(rgba);
-        rgba = small;
-        if (!rgba) return nullptr;
+    const float k = std::min(1.f, float(limit) / std::max(raw->w, raw->h));
+    const int w = std::max(1, int(raw->w * k)), h = std::max(1, int(raw->h * k));
+    Uint32 colorKey = 0;
+    SDL_Surface* rgba = nullptr;
+    // Palettes and colour keys need SDL's own conversion first.
+    if (k < 1.f && !SDL_ISPIXELFORMAT_INDEXED(raw->format->format) && SDL_GetColorKey(raw, &colorKey) != 0) {
+        rgba = shrink(raw, w, h);
+        SDL_FreeSurface(raw);
+    } else {
+        rgba = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
+        SDL_FreeSurface(raw);
+        if (rgba && k < 1.f) {
+            SDL_Surface* small = shrink(rgba, w, h);
+            SDL_FreeSurface(rgba);
+            rgba = small;
+        }
     }
+    if (!rgba) return nullptr;
     if (gamma != 1) {  // brighten, once, instead of on every frame
         uint8_t table[256];
         for (int i = 0; i < 256; ++i) table[i] = uint8_t(std::lround(255 * std::pow(i / 255.f, gamma)));
@@ -69,8 +154,7 @@ std::string lowered(std::string s) {
 }  // namespace
 
 View::View(SDL_Renderer* renderer, const Table& table)
-    : renderer_(renderer), table_(table), playfield_(loadTexture(renderer, table.playfield, kPlayfieldTexture)),
-      scene_(buildScene(table)) {
+    : renderer_(renderer), table_(table), scene_(buildScene(table)) {
     for (const Item& it : table.items) baked_ = baked_ || lowered(it.name).rfind("bm_", 0) == 0;
     drawn_.resize(table.items.size());
     shaped_.resize(table.items.size(), false);
@@ -85,8 +169,24 @@ View::View(SDL_Renderer* renderer, const Table& table)
             for (Shape& shape : buildFlash(table, table.items[size_t(i)], i)) flashes_.push_back(std::move(shape));
     measure();
     makeChrome();
-    for (const Shape& shape : scene_) texture(shape.image, shape.sharp);
-    for (const Shape& shape : flashes_) texture(shape.image);
+    for (const Item& it : table.items) raised_.push_back(it.type == ItemType::Light && raised(it));
+    // Everything the table will show: what its parts and flashers use, and what
+    // the script swaps in while playing, such as a part lit by a flasher. The
+    // latter are read now too: a large picture takes a lot of memory and
+    // seconds to unpack, and a mode may want several at once.
+    std::map<std::string, bool> needed;  // and whether to keep it large
+    for (const Shape& shape : scene_) needed[shape.image] = needed[shape.image] || shape.sharp;
+    for (const Shape& shape : flashes_) needed.try_emplace(shape.image, false);
+    const std::string script = lowered(table.script);
+    for (const auto& [name, data] : table.images)
+        if (!name.empty() && script.find('"' + name + '"') != std::string::npos) needed.try_emplace(name, false);
+    needed.erase("");
+    tight_ = wontFit(needed);
+    const char* coarse = std::getenv("VXPINBALL_COARSE");  // for testing: 1 or 0
+    coarse_ = coarse ? std::atoi(coarse) != 0 : tight_ || logfile::total() < 1536;
+    playfield_ = loadTexture(renderer, table.playfield, detail(renderer, kPlayfieldTexture, tight_));
+    for (const auto& [name, sharp] : needed) texture(name, sharp);
+    loaded_ = true;
 }
 
 // Finds the size each picture should be loaded at to give about a pixel of it to
@@ -123,6 +223,53 @@ void View::measure() {
 }
 
 // Loaded when first needed.
+int View::sizeFor(const std::string& name, bool sharp) const {
+    // A baked atlas holds the whole table.
+    int limit = name.rfind("vlm.", 0) == 0 ? kMaxTexture * 2 : sharp ? kPlayfieldTexture : kMaxTexture / 2;
+    const auto wanted = wanted_.find(name);
+    if (wanted != wanted_.end()) limit = std::max(limit, wanted->second);
+    limit = detail(renderer_, limit, tight_);
+    SDL_RendererInfo info{};
+    if (SDL_GetRendererInfo(renderer_, &info) == 0 && info.max_texture_width > 0)
+        limit = std::min(limit, info.max_texture_width);
+    return limit;
+}
+
+// Whether the table at full quality would leave the machine short of memory.
+// A rough sum in MB of what is still to be taken: the pictures, the cached
+// layers, the sounds, and the script and machine program.
+bool View::wontFit(const std::map<std::string, bool>& needed) const {
+    // Set by what a Pi 3 was measured to use. The graphics driver holds a copy
+    // of each picture besides the one in graphics memory.
+    constexpr long kEngine = 280, kSounds = 96, kSpare = 160;
+    if (const char* set = std::getenv("VXPINBALL_TIGHT")) return std::atoi(set) != 0;
+    const long free = logfile::free();
+    if (free < 0) return false;
+    const auto bytes = [&](const std::vector<uint8_t>& data, int limit) {
+        const SDL_Point size = pictureSize(data);
+        const double k = std::min(1.0, double(limit) / std::max({size.x, size.y, 1}));
+        return double(size.x) * size.y * k * k * 4;
+    };
+    double pictures = bytes(table_.playfield, detail(renderer_, kPlayfieldTexture, false));
+    for (const auto& [name, sharp] : needed) {
+        const auto data = table_.images.find(name);
+        if (data != table_.images.end()) pictures += bytes(data->second, sizeFor(name, sharp));
+    }
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(renderer_, &w, &h);
+    const long layers = long(3.0 * 4 * std::min(double(kCachedPixels), 4.0 * w * h) / 1048576);
+    double sound = 0;  // unpacked, and kept at half the rate
+    for (const auto& [name, data] : table_.sounds)
+        sound += data.size() * (data.size() > 4 && !std::memcmp(data.data(), "RIFF", 4) ? 0.5 : 5.0);
+    const long sounds = std::min(long(sound / 1048576), kSounds);
+    const long need = 2 * long(pictures / 1048576) + layers + sounds + kEngine;
+    const bool tight = need + kSpare > free;
+    logfile::line("memory: pictures %ld, layers %ld, sounds %ld MB; about %ld MB to come, %ld free: %s",
+                  long(pictures / 1048576), layers, sounds, need, free,
+                  tight ? "lower picture and sound quality" : "full quality");
+    return tight;
+}
+
 SDL_Texture* View::texture(const std::string& name, bool sharp) {
     if (name.empty()) return nullptr;
     auto found = textures_.find(name);
@@ -130,16 +277,11 @@ SDL_Texture* View::texture(const std::string& name, bool sharp) {
     const auto data = table_.images.find(name);
     // A baked picture leaves most of its brightness to overlays we do not draw.
     const float gamma = name.rfind("vlm.", 0) == 0 ? 0.65f : 1.f;
-    // A baked atlas holds the whole table.
-    int limit = name.rfind("vlm.", 0) == 0 ? kMaxTexture * 2 : sharp ? kPlayfieldTexture : kMaxTexture / 2;
-    const auto wanted = wanted_.find(name);
-    if (wanted != wanted_.end()) limit = std::max(limit, wanted->second);
-    SDL_RendererInfo info{};
-    if (SDL_GetRendererInfo(renderer_, &info) == 0 && info.max_texture_width > 0)
-        limit = std::min(limit, info.max_texture_width);
+    const int limit = sizeFor(name, sharp);
     SDL_Texture* loaded =
         data == table_.images.end() ? nullptr : loadTexture(renderer_, data->second, limit, gamma);
     textures_[name] = loaded;
+    if (loaded_ && loaded) logfile::line("picture %s read during play", name.c_str());
     return loaded;
 }
 
@@ -155,7 +297,7 @@ View::~View() {
 }
 
 // Fades a one-pixel rim around the outline of a mesh, so edges are not jagged.
-void View::feather(const std::vector<SDL_Vertex>& v, const std::vector<int>& indices, SDL_Texture* texture) {
+std::vector<std::array<int, 3>> View::outline(const std::vector<SDL_Vertex>& v, const std::vector<int>& indices) {
     // An edge on the outline belongs to only one triangle.
     using Point = std::pair<int, int>;
     std::map<std::pair<Point, Point>, std::array<int, 4>> edges;  // uses, ends, third corner
@@ -168,10 +310,17 @@ void View::feather(const std::vector<SDL_Vertex>& v, const std::vector<int>& ind
             auto& entry = edges[std::minmax(key(a), key(b))];
             entry = {entry[0] + 1, a, b, c};
         }
+    std::vector<std::array<int, 3>> found;
+    for (const auto& [k, entry] : edges)
+        if (entry[0] == 1) found.push_back({entry[1], entry[2], entry[3]});
+    return found;
+}
+
+void View::feather(const std::vector<SDL_Vertex>& v, const std::vector<std::array<int, 3>>& edges,
+                   SDL_Texture* texture) {
     std::vector<SDL_Vertex> rim;
-    for (const auto& [k, entry] : edges) {
-        if (entry[0] != 1) continue;
-        const SDL_Vertex a = v[size_t(entry[1])], b = v[size_t(entry[2])], c = v[size_t(entry[3])];
+    for (const std::array<int, 3>& edge : edges) {
+        const SDL_Vertex a = v[size_t(edge[0])], b = v[size_t(edge[1])], c = v[size_t(edge[2])];
         float nx = b.position.y - a.position.y, ny = a.position.x - b.position.x;
         const float len = std::hypot(nx, ny);
         if (len <= 0) continue;
@@ -184,7 +333,29 @@ void View::feather(const std::vector<SDL_Vertex>& v, const std::vector<int>& ind
         a2.color.a = b2.color.a = 0;
         rim.insert(rim.end(), {a, b, b2, a, b2, a2});
     }
-    if (!rim.empty()) SDL_RenderGeometry(renderer_, texture, rim.data(), int(rim.size()), nullptr, 0);
+    if (!rim.empty()) submit(texture, rim.data(), int(rim.size()), nullptr, 0);
+}
+
+// Draws triangles, or while a batch is open keeps them, to go to the graphics
+// chip with all those after them that use the same picture.
+void View::submit(SDL_Texture* texture, const SDL_Vertex* v, int count, const int* indices, int used) {
+    if (!batching_) {
+        SDL_RenderGeometry(renderer_, texture, v, count, indices, used);
+        return;
+    }
+    if (texture != batchTexture_) drawBatch();
+    batchTexture_ = texture;
+    const int first = int(batch_.size());
+    batch_.insert(batch_.end(), v, v + count);
+    for (int i = 0, n = indices ? used : count; i < n; ++i) batchIndices_.push_back(first + (indices ? indices[i] : i));
+}
+
+void View::drawBatch() {
+    if (!batchIndices_.empty())
+        SDL_RenderGeometry(renderer_, batchTexture_, batch_.data(), int(batch_.size()), batchIndices_.data(),
+                           int(batchIndices_.size()));
+    batch_.clear();
+    batchIndices_.clear();
 }
 
 void View::render(const Shape& shape, bool smooth, float turn, Vec2 pivot, const std::string* image) {
@@ -205,12 +376,13 @@ void View::render(const Shape& shape, bool smooth, float turn, Vec2 pivot, const
     }
     // A part given a picture we cannot load keeps its own, rather than go white.
     if (!texture) texture = this->texture(shape.image);
-    SDL_RenderGeometry(renderer_, texture, vertices.data(), int(vertices.size()), shape.indices.data(),
-                       int(shape.indices.size()));
-    if (smooth) feather(vertices, shape.indices, texture);
+    submit(texture, vertices.data(), int(vertices.size()), shape.indices.data(), int(shape.indices.size()));
+    if (!smooth) return;
+    if (!shape.rimmed) shape.rim = outline(vertices, shape.indices), shape.rimmed = true;
+    feather(vertices, shape.rim, texture);
 }
 
-bool View::cached(const Game&, const Shape& shape) const {
+bool View::cached(const Moment&, const Shape& shape) const {
     return shape.source < 0 || drawn_[size_t(shape.source)].visible;
 }
 
@@ -271,7 +443,7 @@ Shape View::swung(const Shape& shape, float degrees) const {
 
 // Brings the parts up to date with the script, and notes which patches of the
 // artwork that and any swinging gate leave out of date.
-void View::follow(const Game& game) {
+void View::follow(const Moment& game) {
     for (int i = 0; i < int(table_.items.size()); ++i) {
         const Item& it = table_.items[size_t(i)];
         if (!shaped_[size_t(i)]) continue;
@@ -339,7 +511,7 @@ void View::follow(const Game& game) {
 }
 
 // Light the flashers throw, added over the finished picture.
-void View::flash(const Game& game, bool high) {
+void View::flash(const Moment& game, bool high) {
     for (const Shape& shape : flashes_) {
         const Flash f = game.flash(shape.source);
         if (f.strength < 0.02f || (shape.z + f.lift >= 2 * Physics::kBallRadius) != high) continue;
@@ -376,11 +548,31 @@ void View::flash(const Game& game, bool high) {
 
 // Draws again, over a ball, the artwork that is above it where it is: wire
 // rails, ramps, plastics and the apron, but not what it is rolling on.
-void View::cover(const Game& game, const Ball& ball) {
+void View::cover(const Moment& game, const Ball& ball) {
     constexpr float kR = Physics::kBallRadius;
     const SDL_FPoint c = map(ball.pos, ball.z + kR);
     const float r = kR * scale_ + 1;
-    // Drawn apart, at twice the size, and then laid over the ball as a disc, so
+    // As dim as the room has made the rest of the picture.
+    const int dim = !lighting_ ? 255 : baked_ ? 235 : 188;
+    // On the playfield, as it mostly is, what is over it is already painted.
+    if (ball.z < kOnFloor && layers_[2] && layerWidth_ > 0 && layerHeight_ > 0) {
+        std::vector<SDL_Vertex> disc;
+        std::vector<int> fan;
+        const float wide = std::max(1.f, table_.right - table_.left) * scale_, high = tableHeight() * scale_;
+        const auto put = [&](float dx, float dy) {
+            disc.push_back({{c.x + dx, c.y + dy},
+                            {Uint8(dim), Uint8(dim), Uint8(dim), 255},  // a texture's own tint is not used here
+                            {std::clamp((c.x + dx - offsetX_) / wide, 0.f, 1.f),
+                             std::clamp((c.y + dy - offsetY_) / high, 0.f, 1.f)}});
+        };
+        put(0, 0);
+        for (int k = 0; k <= 24; ++k)
+            put(r * std::cos(6.2831853f * float(k) / 24), r * std::sin(6.2831853f * float(k) / 24));
+        for (int k = 1; k <= 24; ++k) fan.insert(fan.end(), {0, k, k + 1});
+        SDL_RenderGeometry(renderer_, layers_[2], disc.data(), int(disc.size()), fan.data(), int(fan.size()));
+        return;
+    }
+    // Higher up, such as on a ramp, it is put together here. Drawn apart, at twice the size, and then laid over the ball as a disc, so
     // that nothing around the ball is painted twice.
     const int side = int(std::ceil(4 * r)) + 2;
     if (!patch_ || side != patchSide_) {
@@ -396,8 +588,6 @@ void View::cover(const Game& game, const Ball& ball) {
         patchSide_ = side;
     }
     const float above = ball.z + 1.2f * kR;
-    // As dim as the room has made the rest of the picture.
-    const int dim = !lighting_ ? 255 : baked_ ? 235 : 188;
     // Shapes are bounded where they are drawn in the layers, so the ball is too.
     const float x = (c.x - offsetX_) / scale_, y = (c.y - offsetY_) / scale_, reach = r / scale_;
     const float scale = scale_, offsetX = offsetX_, offsetY = offsetY_;
@@ -459,9 +649,24 @@ void View::cover(const Game& game, const Ball& ball) {
 
 // Draws a layer's artwork, or the part of it within a patch, onto the current
 // target.
-void View::paint(const Game& game, int layer, const SDL_FRect* patch) {
+void View::paint(const Moment& game, int layer, const SDL_FRect* patch) {
+    if (layer == 0) {  // the playfield itself lies under it all
+        const float tw = std::max(1.f, table_.right - table_.left);
+        const SDL_FRect floor{offsetX_, offsetY_ + kHeadroom * scale_, tw * scale_,
+                              (tableHeight() - kHeadroom) * scale_};
+        if (playfield_) {
+            SDL_RenderCopyF(renderer_, playfield_, nullptr, &floor);
+        } else {
+            SDL_SetRenderDrawColor(renderer_, 30, 40, 50, 255);
+            SDL_RenderFillRectF(renderer_, &floor);
+        }
+    }
+    for (int pass = 0; pass < (layer == 2 ? 2 : 1); ++pass)
     for (const Shape& shape : scene_) {
-        if (shape.item >= 0 || shape.flipper >= 0 || shape.aboveBall != (layer == 1) || !cached(game, shape)) continue;
+        if (layer == 2 && shape.aboveBall != (pass == 1)) continue;
+        if (shape.item >= 0 || shape.flipper >= 0 || (layer < 2 && shape.aboveBall != (layer == 1)) ||
+            !cached(game, shape))
+            continue;
         if (patch) {
             const SDL_FRect b = bounds(shape);
             if (b.x > patch->x + patch->w || b.x + b.w < patch->x || b.y > patch->y + patch->h || b.y + b.h < patch->y)
@@ -473,6 +678,16 @@ void View::paint(const Game& game, int layer, const SDL_FRect* patch) {
         const auto swing = shape.source < 0 ? swings_.end() : swings_.find(shape.source);
         if (swing != swings_.end() && swing->second != 0) part = swung(shape, swing->second), draw = &part;
         else if (patch) part = within(shape, *patch), draw = &part;
+        if (layer == 2) {  // only what is higher than a ball on the playfield
+            Shape high = *draw;
+            const auto height = [&](int i) { return high.heights.empty() ? high.height : high.heights[size_t(i)]; };
+            size_t kept = 0;
+            for (size_t i = 0; i + 2 < high.indices.size(); i += 3)
+                if (height(high.indices[i]) + height(high.indices[i + 1]) + height(high.indices[i + 2]) > 3 * kOverBall)
+                    for (size_t k = 0; k < 3; ++k) high.indices[kept++] = high.indices[i + k];
+            high.indices.resize(kept);
+            part = std::move(high), draw = &part;
+        }
         if (draw->indices.empty()) continue;
         const bool swapped = d && d->image != lowered(table_.items[size_t(shape.source)].image);
         if (d && d->opacity >= 0) {
@@ -502,7 +717,7 @@ void View::paint(const Game& game, int layer, const SDL_FRect* patch) {
     }
 }
 
-void View::repaint(const Game& game) {
+void View::repaint(const Moment& game) {
     if (stale_.empty()) return;
     // Patches that overlap are painted once, as one.
     std::vector<SDL_FRect> patches;
@@ -525,30 +740,69 @@ void View::repaint(const Game& game) {
     const float scale = scale_, offsetX = offsetX_, offsetY = offsetY_;
     scale_ *= super_;
     offsetX_ = offsetY_ = 0;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (!layers_[i] || SDL_SetRenderTarget(renderer_, layers_[i]) != 0) continue;
+        scale_ = scale * (i < 2 ? super_ : 1);
         for (const SDL_FRect& p : patches) {
             const int x = int(std::floor(p.x * scale_)) - 2, y = int(std::floor(p.y * scale_)) - 2;
             const SDL_Rect clip{x, y, int(std::ceil((p.x + p.w) * scale_)) + 2 - x,
                                 int(std::ceil((p.y + p.h) * scale_)) + 2 - y};
             SDL_RenderSetClipRect(renderer_, &clip);
             SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
-            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 0);
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, i == 0 ? 255 : 0);
             SDL_RenderFillRect(renderer_, &clip);
             SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
             paint(game, i, &p);
         }
         SDL_RenderSetClipRect(renderer_, nullptr);
     }
+    occupy(game);
     SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = offsetX;
     offsetY_ = offsetY;
 }
 
+// Marks the tiles of the layer above the ball that anything is drawn in. Much
+// of it is bare, and blending bare picture costs a small graphics chip as much
+// as blending artwork.
+void View::occupy(const Moment& game) {
+    used_.assign(size_t(kTilesAcross * kTilesDown), false);
+    const float tw = std::max(1.f, table_.right - table_.left), th = tableHeight();
+    for (const Shape& shape : scene_) {
+        if (!shape.aboveBall || shape.item >= 0 || shape.flipper >= 0 || !cached(game, shape)) continue;
+        const auto swing = shape.source < 0 ? swings_.end() : swings_.find(shape.source);
+        const SDL_FRect b = bounds(swing != swings_.end() && swing->second != 0 ? swung(shape, swing->second) : shape);
+        const auto tile = [](float at, float span, int count) {
+            return std::clamp(int(at / span * float(count)), 0, count - 1);
+        };
+        for (int y = tile(b.y - 4, th, kTilesDown); y <= tile(b.y + b.h + 4, th, kTilesDown); ++y)
+            for (int x = tile(b.x - 4, tw, kTilesAcross); x <= tile(b.x + b.w + 4, tw, kTilesAcross); ++x)
+                used_[size_t(y * kTilesAcross + x)] = true;
+    }
+}
+
+void View::copyAbove(const SDL_FRect& area) {
+    int w = 0, h = 0;
+    if (SDL_QueryTexture(layers_[1], nullptr, nullptr, &w, &h) != 0) return;
+    for (int y = 0; y < kTilesDown; ++y)
+        for (int x = 0; x < kTilesAcross; ++x) {
+            if (!used_[size_t(y * kTilesAcross + x)]) continue;
+            int end = x;  // a run of tiles is one copy
+            while (end + 1 < kTilesAcross && used_[size_t(y * kTilesAcross + end + 1)]) ++end;
+            const SDL_Rect from{w * x / kTilesAcross, h * y / kTilesDown, 0, 0};
+            const SDL_Rect src{from.x, from.y, w * (end + 1) / kTilesAcross - from.x,
+                               h * (y + 1) / kTilesDown - from.y};
+            const SDL_FRect to{area.x + area.w * float(src.x) / float(w), area.y + area.h * float(src.y) / float(h),
+                               area.w * float(src.w) / float(w), area.h * float(src.h) / float(h)};
+            SDL_RenderCopyF(renderer_, layers_[1], &src, &to);
+            x = end;
+        }
+}
+
 // Things the script shows and hides are left out of the cache and drawn live.
 // The fixed artwork is drawn once per window size; each frame only copies it.
-void View::cacheLayers(const Game& game, int width, int height) {
+void View::cacheLayers(const Moment& game, int width, int height) {
     if (width == layerWidth_ && height == layerHeight_) return;
     layerWidth_ = width;
     layerHeight_ = height;
@@ -566,23 +820,28 @@ void View::cacheLayers(const Game& game, int width, int height) {
     const SDL_BlendMode premultiplied = SDL_ComposeCustomBlendMode(
         SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
         SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
+        const float larger = i < 2 ? super : 1;  // the ball's patch needs no smoothing
+        scale_ = scale * larger;
         if (layers_[i]) SDL_DestroyTexture(layers_[i]);
         layers_[i] = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET,
-                                       int(width * super), int(height * super));
+                                       int(width * larger), int(height * larger));
         if (!layers_[i] || SDL_SetRenderTarget(renderer_, layers_[i]) != 0) {
             SDL_Log("cannot cache artwork: %s", SDL_GetError());
             continue;
         }
-        if (SDL_SetTextureBlendMode(layers_[i], premultiplied) != 0)
+        // The first is solid, and simply copied.
+        if (i == 0) SDL_SetTextureBlendMode(layers_[i], SDL_BLENDMODE_NONE);
+        else if (SDL_SetTextureBlendMode(layers_[i], premultiplied) != 0)
             SDL_SetTextureBlendMode(layers_[i], SDL_BLENDMODE_BLEND);
         SDL_SetTextureScaleMode(layers_[i], SDL_ScaleModeLinear);
-        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 0);
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, i == 0 ? 255 : 0);
         SDL_RenderClear(renderer_);
         SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);  // used by plain-colour shapes
         paint(game, i, nullptr);
     }
     stale_.clear();
+    occupy(game);
     SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = offsetX;
@@ -659,8 +918,11 @@ void View::fill(const std::vector<Vec2>& convex, SDL_Color color) {
     std::vector<int> index;
     for (int i = 1; i + 1 < int(v.size()); ++i) index.insert(index.end(), {0, i, i + 1});
     if (index.empty()) return;
-    SDL_RenderGeometry(renderer_, nullptr, v.data(), int(v.size()), index.data(), int(index.size()));
-    feather(v, index, nullptr);
+    submit(nullptr, v.data(), int(v.size()), index.data(), int(index.size()));
+    const int n = int(v.size());
+    std::vector<std::array<int, 3>> sides;  // of a fan: each with a corner inside of it
+    for (int i = 0; i < n; ++i) sides.push_back({i, (i + 1) % n, i == 0 ? 2 : i == n - 1 ? n - 2 : 0});
+    feather(v, sides, nullptr);
 }
 
 void View::disc(Vec2 c, float r, SDL_Color color) {
@@ -787,7 +1049,9 @@ void View::chrome(const Ball& ball, Uint8 alpha) {
         fan.insert(fan.end(), {0, 1 + i, 1 + (i + 1) % kPoints});
     }
     SDL_RenderGeometry(renderer_, chrome_, skin.data(), int(skin.size()), fan.data(), int(fan.size()));
-    feather(skin, fan, chrome_);
+    std::vector<std::array<int, 3>> round;
+    for (int i = 0; i < kPoints; ++i) round.push_back({1 + i, 1 + (i + 1) % kPoints, 0});
+    feather(skin, round, chrome_);
 
     // The playfield in the mirror: nothing in the middle, strongest at the rim
     // and on the side nearest the player.
@@ -839,7 +1103,7 @@ void View::rod(float x, float top, float bottom, float half, SDL_Color base) {
 }
 
 // Rubber tip, collar, rod in its spring, and the knob the player pulls.
-void View::drawPlunger(const Physics& physics, Uint8 alpha, float held) {
+void View::drawPlunger(const Moment::Stage& physics, Uint8 alpha, float held) {
     const Vec2 c = physics.plungerDrawn(held);
     const float half = std::clamp(physics.plungerWidth() / 2, 14.f, 24.f);
     const SDL_Color rubber{70, 62, 66, alpha}, chrome{175, 180, 195, alpha}, brass{205, 160, 70, alpha};
@@ -871,26 +1135,61 @@ void View::drawPlunger(const Physics& physics, Uint8 alpha, float held) {
 }
 
 // A pool of light: full in the middle, fading to nothing at the rim.
+// Adds a soft patch of light to those waiting to be drawn: all of them go to
+// the graphics chip at once, which costs a fraction of one at a time.
 void View::radial(Vec2 centre, const std::vector<Vec2>& rim, SDL_Color inner, SDL_Color outer) {
-    constexpr int kRings = 4;
+    const int kRings = coarse_ ? 2 : 4;  // steps of the fade
     const int n = int(rim.size());
     if (n < 3) return;
-    std::vector<SDL_Vertex> v{{map(centre), inner, {0, 0}}};
+    const int first = int(patches_.size());
+    patches_.push_back({map(centre), inner, {0, 0}});
     for (int ring = 1; ring <= kRings; ++ring) {
         const float t = float(ring) / kRings, k = (1 - t) * (1 + t * 0.5f);
         const auto mix = [t](Uint8 a, Uint8 b) { return Uint8(float(a) + (float(b) - float(a)) * t); };
         const SDL_Color c{mix(inner.r, outer.r), mix(inner.g, outer.g), mix(inner.b, outer.b), Uint8(inner.a * k)};
         for (const Vec2& p : rim)
-            v.push_back({map({centre.x + (p.x - centre.x) * t, centre.y + (p.y - centre.y) * t}), c, {0, 0}});
+            patches_.push_back({map({centre.x + (p.x - centre.x) * t, centre.y + (p.y - centre.y) * t}), c, {0, 0}});
     }
-    std::vector<int> index;
-    for (int i = 0; i < n; ++i) index.insert(index.end(), {0, 1 + i, 1 + (i + 1) % n});
+    for (int i = 0; i < n; ++i)
+        for (const int at : {0, 1 + i, 1 + (i + 1) % n}) patchIndices_.push_back(first + at);
     for (int ring = 1; ring < kRings; ++ring)
         for (int i = 0; i < n; ++i) {
             const int in = 1 + (ring - 1) * n + i, next = 1 + (ring - 1) * n + (i + 1) % n;
-            index.insert(index.end(), {in, in + n, next + n, in, next + n, next});
+            for (const int at : {in, in + n, next + n, in, next + n, next}) patchIndices_.push_back(first + at);
         }
-    SDL_RenderGeometry(renderer_, nullptr, v.data(), int(v.size()), index.data(), int(index.size()));
+}
+
+// The rim of a round patch of light.
+std::vector<Vec2> View::round(Vec2 c, float r) const {
+    const int points = coarse_ ? 12 : 20;
+    std::vector<Vec2> rim;
+    for (int i = 0; i < points; ++i) {
+        const float a = 6.2831853f * float(i) / float(points);
+        rim.push_back({c.x + r * std::cos(a), c.y + r * std::sin(a)});
+    }
+    return rim;
+}
+
+// Drops the points of an outline that hardly bend it: a spline gives many more
+// than the glow of a small lamp can show.
+void View::thin(std::vector<Vec2>& outline) {
+    constexpr float kBend = 1.5f;  // table units
+    std::vector<Vec2> kept;
+    for (size_t i = 0; i < outline.size(); ++i) {
+        const Vec2 a = kept.empty() ? outline.back() : kept.back(), p = outline[i], b = outline[(i + 1) % outline.size()];
+        const float x = b.x - a.x, y = b.y - a.y, length = std::hypot(x, y);
+        const float off = length > 0 ? std::fabs((p.x - a.x) * y - (p.y - a.y) * x) / length : std::hypot(p.x - a.x, p.y - a.y);
+        if (off >= kBend || std::hypot(p.x - a.x, p.y - a.y) > 25) kept.push_back(p);
+    }
+    if (kept.size() >= 3) outline = std::move(kept);
+}
+
+void View::drawPatches() {
+    if (!patchIndices_.empty())
+        SDL_RenderGeometry(renderer_, nullptr, patches_.data(), int(patches_.size()), patchIndices_.data(),
+                           int(patchIndices_.size()));
+    patches_.clear();
+    patchIndices_.clear();
 }
 
 namespace {
@@ -900,13 +1199,17 @@ SDL_Color lampColor(uint32_t c, float alpha) {
 }  // namespace
 
 // The room is dim. A light map, brighter around every lit lamp, multiplies the
-// picture, and the lamps themselves then get a glow added on top.
-void View::light(Game& game, const SDL_FRect& area) {
+// picture, and the lamps themselves then get a glow added on top. The map is
+// made before anything goes to the screen: to leave the screen for a texture
+// half way through a frame costs a small graphics chip dear. It is kept while
+// no lamp changes.
+void View::makeLight(const Moment& game, const SDL_FRect& area) {
     constexpr int kShrink = 4;  // the light map is soft, so it can be small
     const int w = std::max(1, int(area.w) / kShrink), h = std::max(1, int(area.h) / kShrink);
     if (!lightMap_ || w != lightWidth_ || h != lightHeight_) {
         SDL_DestroyTexture(lightMap_);
         lightMap_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
+        lamps_.clear();
         if (!lightMap_) return;
         SDL_SetTextureBlendMode(lightMap_, SDL_BLENDMODE_MOD);
         lightWidth_ = w;
@@ -916,11 +1219,21 @@ void View::light(Game& game, const SDL_FRect& area) {
     for (int i = 0; i < int(table_.items.size()); ++i)
         if (table_.items[size_t(i)].type == ItemType::Light && game.lit(i)) lit.push_back(i);
 
-    const auto circle = [](Vec2 c, float r) {
-        std::vector<Vec2> rim;
-        for (int i = 0; i < 20; ++i) rim.push_back({c.x + r * std::cos(i * 0.314159f), c.y + r * std::sin(i * 0.314159f)});
-        return rim;
-    };
+    // All that the map depends on.
+    std::vector<uint32_t> now{uint32_t(std::lround(scale_ * 4096))};
+    for (const int i : lit) {
+        const Vec2 moved = game.shift(i);
+        for (const uint32_t v : {uint32_t(i), game.lampColor(i, true), game.lampColor(i, false),
+                                 uint32_t(std::lround(game.brightness(i) * 32)),
+                                 uint32_t(std::lround(moved.x)), uint32_t(std::lround(moved.y))})
+            now.push_back(v);
+    }
+    if (now == lamps_) return;
+    // On a small machine at most every other frame: the eye does not tell.
+    if (!lamps_.empty() && logfile::total() < 1536 && (++lightTurn_ & 1)) return;
+    lamps_ = std::move(now);
+
+    const auto circle = [this](Vec2 c, float r) { return round(c, r); };
 
     const float scale = scale_, x = offsetX_, y = offsetY_;
     scale_ = scale / kShrink;
@@ -940,11 +1253,11 @@ void View::light(Game& game, const SDL_FRect& area) {
         const Vec2 moved = game.shift(i), at{it->center.x + moved.x, it->center.y + moved.y};
         radial(at, circle(at, reach), lampColor(full, strength), lampColor(edge, strength));
     }
+    drawPatches();
     SDL_SetRenderTarget(renderer_, screen::canvas());
     scale_ = scale;
     offsetX_ = x;
     offsetY_ = y;
-    SDL_RenderCopyF(renderer_, lightMap_, nullptr, &area);
 }
 
 // Whether a lamp sits up on a plastic or a raised playfield, over the covers.
@@ -957,17 +1270,13 @@ bool View::raised(const Item& it) const {
 
 // The glow of the lit lamps: those at playfield height before the covers are
 // drawn, so that they are hidden by them, and the raised ones after.
-void View::glows(Game& game, bool high) {
-    const auto circle = [](Vec2 c, float r) {
-        std::vector<Vec2> rim;
-        for (int i = 0; i < 20; ++i) rim.push_back({c.x + r * std::cos(i * 0.314159f), c.y + r * std::sin(i * 0.314159f)});
-        return rim;
-    };
+void View::glows(const Moment& game, bool high) {
+    const auto circle = [this](Vec2 c, float r) { return round(c, r); };
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_ADD);
     std::vector<Vec2> glowing;
     for (int i = 0; i < int(table_.items.size()); ++i) {
         const Item* it = &table_.items[size_t(i)];
-        if (it->type != ItemType::Light || !game.lit(i) || raised(*it) != high) continue;
+        if (it->type != ItemType::Light || !game.lit(i) || raised_[size_t(i)] != high) continue;
         const uint32_t full = game.lampColor(i, true), edge = game.lampColor(i, false);
         const Vec2 moved = game.shift(i), at{it->center.x + moved.x, it->center.y + moved.y};
         // Tables stack several lamps on one spot; glows added up would burn it white.
@@ -977,8 +1286,13 @@ void View::glows(Game& game, bool high) {
             continue;
         glowing.push_back(at);
         // The lamp's own shape, such as an arrow or a circle set in the playfield.
-        std::vector<Vec2> shape = spline(it->points, true);
-        if (shape.size() > 3) shape.pop_back();
+        std::vector<Vec2>& outline = outlines_[i];
+        if (outline.empty()) {
+            outline = spline(it->points, true);
+            if (outline.size() > 3) outline.pop_back();
+            if (coarse_) thin(outline);
+        }
+        std::vector<Vec2> shape = outline;
         for (Vec2& p : shape) p = {p.x + moved.x, p.y + moved.y};
         float size = 1;
         for (const Vec2& p : shape) size = std::max(size, std::hypot(p.x - at.x, p.y - at.y));
@@ -991,12 +1305,13 @@ void View::glows(Game& game, bool high) {
         else if (size < 90) radial(at, shape, lampColor(full, 130 * level), lampColor(edge, 140 * level));
         if (it->bulb && !baked_) radial(at, circle(at, 30), lampColor(edge, 45 * level), lampColor(edge, 45 * level));
     }
+    drawPatches();
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 }
 
 // A struck pop bumper shakes: its own picture, copied from the layers it is
 // drawn in, jumps about for a moment.
-void View::shake(const Game& game, const SDL_FRect& area) {
+void View::shake(const Moment& game, const SDL_FRect& area) {
     constexpr int kPoints = 24;
     for (int i = 0; i < int(table_.items.size()); ++i) {
         const Item& it = table_.items[size_t(i)];
@@ -1019,9 +1334,8 @@ void View::shake(const Game& game, const SDL_FRect& area) {
             put(r * std::cos(a), r * std::sin(a));
         }
         for (int k = 1; k <= kPoints; ++k) fan.insert(fan.end(), {0, k, k + 1});
-        for (SDL_Texture* layer : layers_)
-            if (layer)
-                SDL_RenderGeometry(renderer_, layer, disc.data(), int(disc.size()), fan.data(), int(fan.size()));
+        if (layers_[2])  // the raised parts alone: the first layer is solid
+            SDL_RenderGeometry(renderer_, layers_[2], disc.data(), int(disc.size()), fan.data(), int(fan.size()));
     }
 }
 
@@ -1066,11 +1380,12 @@ float View::panelWidth(int height) const {
 
 // Moves the camera towards the ball furthest down the table, the one that needs
 // attention. The height is kept in drawn units, the width in table units.
-void View::follow(const Physics& physics, float seen) {
+void View::follow(const Moment::Stage& physics, float seen) {
     const auto down = [&](Vec2 at) { return (at.y - table_.top) * kTilt + kHeadroom; };
     const Vec2 lane = physics.hasLane() ? physics.lane() : Vec2{table_.right, table_.bottom};
     const Ball* target = nullptr;
     float lowest = 0;
+    bool loose = false;  // whether the target is in nothing's grip
     for (const Ball& ball : physics.balls()) {
         if (ball.heldBy >= 0) {
             const std::string name = lowered(table_.items[size_t(ball.heldBy)].name);
@@ -1079,7 +1394,11 @@ void View::follow(const Physics& physics, float seen) {
         // One waiting at the plunger matters only if there is no other.
         const bool waiting = std::fabs(ball.pos.x - lane.x) < 60 && ball.pos.y > table_.bottom * 0.75f;
         const float rank = waiting ? ball.pos.y - table_.bottom * 2 : ball.pos.y;
-        if (!target || rank > lowest) target = &ball, lowest = rank;
+        // A held ball matters only if none is loose: a table may keep its
+        // spares in holes of any name at the bottom.
+        const bool isLoose = ball.heldBy < 0;
+        if (!target || (isLoose && !loose) || (isLoose == loose && rank > lowest))
+            target = &ball, lowest = rank, loose = isLoose;
     }
     // With no ball in sight, show the flippers.
     // The ball rides a third of the way down the view, leaving the rest to show
@@ -1111,7 +1430,12 @@ void View::follow(const Physics& physics, float seen) {
 }
 
 void View::draw(Game& game, bool outlines) {
-    const Physics& physics = game.physics();
+    moment_.capture(game, table_);
+    draw(moment_, outlines);
+}
+
+void View::draw(const Moment& game, bool outlines) {
+    const Moment::Stage& physics = game.physics();
     int w = 0, h = 0;
     screen::size(renderer_, &w, &h);
     // Drawn first, as that is done in a texture of its own.
@@ -1162,7 +1486,7 @@ void View::draw(Game& game, bool outlines) {
         offsetY_ = bar + std::clamp((h - bar) / 2.f - camera_.y * scale_, h - bar - th * scale_, 0.f);
 
     // A table that never stops animating is repainted less often, so that this
-    // takes no more than about a quarter of the time and the ball stays smooth.
+    // takes only a part of the time and the ball stays smooth.
     const Uint64 started = SDL_GetPerformanceCounter();
     const bool paintNow = started >= nextPaint_;
     if (paintNow) follow(game);
@@ -1170,20 +1494,17 @@ void View::draw(Game& game, bool outlines) {
     if (paintNow) {
         repaint(game);
         SDL_RenderFlush(renderer_);
-        nextPaint_ = SDL_GetPerformanceCounter() + 3 * (SDL_GetPerformanceCounter() - started);
+        // A small machine gives it a tenth of the time rather than a quarter.
+        const Uint64 rest = logfile::total() < 1536 ? 9 : 3;
+        nextPaint_ = SDL_GetPerformanceCounter() + rest * (SDL_GetPerformanceCounter() - started);
     }
+    const SDL_FRect area{offsetX_, offsetY_, tw * scale_, th * scale_};
+    if (lighting_) makeLight(game, area);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
-    const SDL_FRect area{offsetX_, offsetY_, tw * scale_, th * scale_};
-    const SDL_FRect floor{area.x, area.y + kHeadroom * scale_, area.w, area.h - kHeadroom * scale_};
-    if (playfield_) {
-        SDL_RenderCopyF(renderer_, playfield_, nullptr, &floor);
-    } else {
-        SDL_SetRenderDrawColor(renderer_, 30, 40, 50, 255);
-        SDL_RenderFillRectF(renderer_, &floor);
-    }
     if (layers_[0]) SDL_RenderCopyF(renderer_, layers_[0], nullptr, &area);
+    batching_ = true;  // parts and flippers: many small pieces
     for (const Shape& shape : scene_)
         if (shape.item >= 0 && !physics.dropped(shape.item) && game.visible(shape.source)) render(shape, true);
     for (const Shape& shape : scene_) {
@@ -1226,6 +1547,9 @@ void View::draw(Game& game, bool outlines) {
         height_ = 0;
     }
 
+    drawBatch();
+    batching_ = false;
+
     if (physics.plungerVisible()) drawPlunger(physics, 255, game.launchPull());
 
     auto drawShadow = [&](const Ball& ball) {
@@ -1250,12 +1574,12 @@ void View::draw(Game& game, bool outlines) {
         if (ball.z < kRaised && !stored(ball)) drawShadow(ball);
     if (lighting_) glows(game, false);
     flash(game, false);
-    if (layers_[1]) SDL_RenderCopyF(renderer_, layers_[1], nullptr, &area);
+    if (layers_[1]) copyAbove(area);
     shake(game, area);
     // The plunger shows through the apron or cover over it.
     if (physics.plungerVisible()) drawPlunger(physics, 120, game.launchPull());
     if (lighting_) {
-        light(game, area);
+        if (lightMap_) SDL_RenderCopyF(renderer_, lightMap_, nullptr, &area);
         glows(game, true);
     }
     // Lowest first. Each is drawn over the lit picture, to stay solid steel, and

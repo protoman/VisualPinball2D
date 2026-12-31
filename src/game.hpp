@@ -68,6 +68,7 @@ public:
                   bool backglass = false);  // the table has one to show
     ~Game();
     void step();  // one Physics::kStep
+    void frame();  // one is about to be drawn: timers that run once a frame are due
     void key(Key key, bool down);
     void newBall();
 

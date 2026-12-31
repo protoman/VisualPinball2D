@@ -13,6 +13,12 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL REQUIRED IMPORTED_TARGET sdl2 SDL2_image SDL2_mixer)
 find_package(ZLIB REQUIRED)
 
+# A cross build's toolchain applies to what is built from elsewhere too.
+set(TOOLCHAIN_ARG "")
+if(CMAKE_TOOLCHAIN_FILE)
+  set(TOOLCHAIN_ARG -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
+endif()
+
 # VBScript engine for table scripts (from Wine, LGPL). Needs bison to build.
 include(ExternalProject)
 set(VBS_SOURCE ${CMAKE_BINARY_DIR}/libwinevbs/src)
@@ -24,7 +30,7 @@ ExternalProject_Add(libwinevbs_build
   BINARY_DIR ${VBS_BINARY}
   CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPLATFORM=linux -DARCH=x64
              -DBUILD_SHARED=OFF -DBUILD_STATIC=ON
-             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} ${TOOLCHAIN_ARG}
   PATCH_COMMAND ${CMAKE_COMMAND} -DSOURCE=${VBS_SOURCE} -P ${CMAKE_SOURCE_DIR}/cmake/sandbox-vbs.cmake
   BUILD_BYPRODUCTS ${VBS_BINARY}/libwinevbs.a
   INSTALL_COMMAND "")
@@ -57,7 +63,7 @@ if(VXPINBALL_PINMAME)
     BINARY_DIR ${PINMAME_BINARY}
     PATCH_COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/cmake/libpinmame/CMakeLists.txt <SOURCE_DIR>/CMakeLists.txt
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPLATFORM=linux -DARCH=${PINMAME_ARCH} -DBUILD_STATIC=OFF
-               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} ${TOOLCHAIN_ARG}
                "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS} ${PINMAME_FLAGS}"
                "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS} ${PINMAME_FLAGS}"
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target pinmame_shared --parallel
@@ -85,7 +91,13 @@ target_compile_definitions(game PRIVATE __LIBWINEVBS__ WINE_UNICODE_NATIVE NOMIN
 target_compile_options(game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(game PUBLIC core rom PRIVATE winevbs m)
 
-add_executable(vxpinball src/main.cpp src/view.cpp src/scene.cpp src/audio.cpp src/backglass.cpp src/dmd.cpp)
+add_executable(vxpinball src/main.cpp src/view.cpp src/moment.cpp src/scene.cpp src/audio.cpp src/backglass.cpp src/dmd.cpp)
+if(CMAKE_CROSSCOMPILING)
+    # So that the crash report in the log can name the functions.
+    target_compile_options(vxpinball PRIVATE -funwind-tables)
+    add_compile_options(-funwind-tables)
+    set_target_properties(vxpinball PROPERTIES ENABLE_EXPORTS ON)
+endif()
 target_link_libraries(vxpinball PRIVATE game PkgConfig::SDL)
 target_compile_options(vxpinball PRIVATE -Wall -Wextra)
 

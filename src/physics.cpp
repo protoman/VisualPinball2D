@@ -437,6 +437,19 @@ void Physics::buildRamp(const Item& it, int index) {
             add(c);
         }
     }
+    for (size_t i = 0; i + 1 < r.path.size(); ++i) {
+        const Vec2 a = r.path[i], b = r.path[i + 1];
+        const Vec2 lo{std::min(a.x, b.x), std::min(a.y, b.y)}, hi{std::max(a.x, b.x), std::max(a.y, b.y)};
+        if (i % Ramp::kRun == 0) r.runs.push_back({lo, hi});
+        Ramp::Box& run = r.runs.back();
+        run.lo = {std::min(run.lo.x, lo.x), std::min(run.lo.y, lo.y)};
+        run.hi = {std::max(run.hi.x, hi.x), std::max(run.hi.y, hi.y)};
+    }
+    r.box = r.runs.front();
+    for (const Ramp::Box& run : r.runs) {
+        r.box.lo = {std::min(r.box.lo.x, run.lo.x), std::min(r.box.lo.y, run.lo.y)};
+        r.box.hi = {std::max(r.box.hi.x, run.hi.x), std::max(r.box.hi.y, run.hi.y)};
+    }
     ramps_.push_back(std::move(r));
 }
 
@@ -601,12 +614,25 @@ void Physics::buildGrid() {
     }
 }
 
+namespace {
+// How far a point is from a box, squared; 0 inside it.
+float outside(Vec2 lo, Vec2 hi, Vec2 p) {
+    const float x = std::max({lo.x - p.x, p.x - hi.x, 0.f}), y = std::max({lo.y - p.y, p.y - hi.y, 0.f});
+    return x * x + y * y;
+}
+}  // namespace
+
 Physics::OnRamp Physics::locate(const Ramp& r, Vec2 p) {
     size_t best = 0;
     float nearest = 1e18f;
-    for (size_t i = 0; i + 1 < r.path.size(); ++i) {
-        const Vec2 d = p - (r.path[i] + (r.path[i + 1] - r.path[i]) * project(p, r.path[i], r.path[i + 1]));
-        if (dot(d, d) < nearest) nearest = dot(d, d), best = i;
+    for (size_t run = 0; run < r.runs.size(); ++run) {
+        // Nothing in a box farther off than the nearest so far can be nearer.
+        if (outside(r.runs[run].lo, r.runs[run].hi, p) > nearest) continue;
+        const size_t first = run * Ramp::kRun, end = std::min(first + Ramp::kRun, r.path.size() - 1);
+        for (size_t i = first; i < end; ++i) {
+            const Vec2 d = p - (r.path[i] + (r.path[i + 1] - r.path[i]) * project(p, r.path[i], r.path[i + 1]));
+            if (dot(d, d) < nearest) nearest = dot(d, d), best = i;
+        }
     }
     const Vec2 a = r.path[best], b = r.path[best + 1];
     const float len = std::max(length(b - a), 1e-3f);
@@ -729,6 +755,8 @@ void Physics::followRamps(Ball& ball) {
         if (off_[size_t(r.item)]) continue;
         if (r.lowest > before + kStepUp) continue;
         if (ball.vz > 0) continue;  // on the way up it passes; it lands coming down
+        const float reach = std::max(r.startWidth, r.endWidth) / 2 + kBallRadius;
+        if (outside(r.box.lo, r.box.hi, ball.pos) > reach * reach) continue;  // nowhere near it
         const OnRamp o = locate(r, ball.pos);
         // A ball dropping out of the air is caught if any part of it meets the
         // rails; one rolling up to a ramp has to be on it.
@@ -1113,10 +1141,13 @@ void Physics::stepBall(Ball& ball) {
         }
         // Playfield things are overhead to a ball below it.
         if (ball.under && !zone.catches && zone.z > -kBallRadius) continue;
-        const bool inside = (level || (ball.under && zone.catches)) && length(ball.pos - zone.a) < zone.radius;
-        bool& was = inside_[{ball.id, int(z)}];
+        // Most are nowhere near: told without measuring the distance.
+        const bool inside = (level || (ball.under && zone.catches)) && std::fabs(ball.pos.x - zone.a.x) < zone.radius &&
+                            std::fabs(ball.pos.y - zone.a.y) < zone.radius && length(ball.pos - zone.a) < zone.radius;
+        // Only a trigger minds whether the ball was in it before.
+        bool* const was = zone.type == ItemType::Trigger ? &inside_[{ball.id, int(z)}] : nullptr;
         if (zone.type == ItemType::Trigger) {
-            if (inside != was) emit(inside ? Event::Hit : Event::UnHit, zone.item, ball.id);
+            if (inside != *was) emit(inside ? Event::Hit : Event::UnHit, zone.item, ball.id);
         } else if (inside && ball.leaving != zone.item && !disabled_[size_t(zone.item)] &&
                    (zone.depth < 0 || ballCount(zone.item) == 0)) {  // a kicker holds one ball
             if (scripted_ && zone.depth < 0) {  // through the hole
@@ -1141,7 +1172,7 @@ void Physics::stepBall(Ball& ball) {
             ball.leaving = -1;
             emit(Event::UnHit, zone.item, ball.id);
         }
-        was = inside;
+        if (was) *was = inside;
         if (ball.heldBy >= 0) break;
     }
 }
