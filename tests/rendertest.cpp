@@ -13,14 +13,14 @@
 namespace {
 constexpr int kW = 640, kH = 360;
 
-SDL_Texture* checks(SDL_Renderer* r) {
-    SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 64, 64);
-    std::vector<Uint32> p(64 * 64);
-    for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 64; ++x)  // four colours in quarters, fading downwards, in squares
-            p[size_t(y * 64 + x)] = Uint32(255 - y * 3) << 24 | ((x / 8 + y / 8) % 2 ? 0x404040u : 0u) |
-                                    (x < 32 ? (y < 32 ? 0xff0000u : 0x0000ffu) : (y < 32 ? 0x00ff00u : 0xffff00u));
-    SDL_UpdateTexture(t, nullptr, p.data(), 64 * 4);
+SDL_Texture* checks(SDL_Renderer* r, int w = 64, int h = 64) {
+    SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
+    std::vector<Uint32> p(size_t(w) * size_t(h));
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)  // four colours in quarters, fading downwards, in squares
+            p[size_t(y * w + x)] = Uint32(255 - y * 3 * 64 / h) << 24 | ((x * 8 / w + y * 8 / h) % 2 ? 0x404040u : 0u) |
+                                   (x < w / 2 ? (y < h / 2 ? 0xff0000u : 0x0000ffu) : (y < h / 2 ? 0x00ff00u : 0xffff00u));
+    SDL_UpdateTexture(t, nullptr, p.data(), w * 4);
     SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
     SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
     return t;
@@ -91,6 +91,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_Texture* picture = checks(r);
+    // Sizes whose rows do not fill the chip's 64 byte steps, as a table's do.
+    SDL_Texture* odd = checks(r, 100, 100);
+    SDL_Texture* large = checks(r, 616, 1280);
+    // The last one made before the surfaces drawn on, which lie next to it.
+    SDL_Texture* late = checks(r, 100, 100);
     SDL_Texture* frame = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, kW, kH);
     SDL_Texture* aside = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, 200, 150);
     const SDL_BlendMode premultiplied = SDL_ComposeCustomBlendMode(
@@ -117,6 +122,11 @@ int main(int argc, char** argv) {
         std::vector<SDL_FRect> dots;
         for (int k = 0; k < 40; ++k) dots.push_back({float(390 + k % 10 * 20), float(290 + k / 10 * 15), 8, 8});
         SDL_RenderFillRectsF(r, dots.data(), int(dots.size()));
+        const SDL_FRect beside{20, 200, 60, 60}, below{20, 270, 40, 83};
+        SDL_RenderCopyF(r, odd, nullptr, &beside);
+        SDL_RenderCopyF(r, large, nullptr, &below);
+        const SDL_FRect after{90, 200, 60, 60};
+        SDL_RenderCopyF(r, late, nullptr, &after);
         SDL_RenderReadPixels(r, nullptr, SDL_PIXELFORMAT_ARGB8888, pixels.data(), kW * 4);
         SDL_SetRenderTarget(r, nullptr);
         SDL_SetRenderDrawColor(r, 0, 0, 0, 255);

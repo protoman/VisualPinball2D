@@ -15,6 +15,9 @@
 
 #ifdef VXPINBALL_PINMAME
 #include <libpinmame.h>
+#ifdef __PPU__
+#include "threads.hpp"  // this toolchain has no std::mutex
+#endif
 #endif
 
 namespace rom {
@@ -26,8 +29,15 @@ bool started = false;
 Steadier steadier;
 
 // The emulator calls from its own thread.
-std::mutex lock;
-std::condition_variable stateChanged;
+#ifdef __PPU__
+using Mutex = ps3pm::mutex;
+using Signal = ps3pm::condition_variable;
+#else
+using Mutex = std::mutex;
+using Signal = std::condition_variable;
+#endif
+Mutex lock;
+Signal stateChanged;
 bool emulating = false;
 std::vector<uint8_t> dots;
 int dotsWide = 0, dotsHigh = 0, shades = 3, channels = 1;
@@ -50,7 +60,7 @@ void PINMAMECALLBACK onLog(PINMAME_LOG_LEVEL level, const char* format, va_list 
 }
 
 void PINMAMECALLBACK onState(int state, void* const) {
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     emulating = state == 1;  // 2 is still starting
     stateChanged.notify_all();
 }
@@ -105,7 +115,7 @@ void drawDigits() {
 void PINMAMECALLBACK onDisplay(int index, void* data, PinmameDisplayLayout* layout, void* const) {
     if (!data) return;
     const int type = layout->type & PINMAME_DISPLAY_TYPE_SEGMASK;
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     if (type >= PINMAME_DISPLAY_TYPE_SEG10 && type <= PINMAME_DISPLAY_TYPE_SEG7SC) {
         Digits& d = digits[index];
         d.top = layout->top;
@@ -127,13 +137,13 @@ void PINMAMECALLBACK onDisplay(int index, void* data, PinmameDisplayLayout* layo
 }
 
 int PINMAMECALLBACK onAudioAvailable(PinmameAudioInfo* info, void* const) {
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     channels = info->channels;
     return info->samplesPerFrame;
 }
 
 int PINMAMECALLBACK onAudio(void* buffer, int samples, void* const) {
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     const auto* in = static_cast<const int16_t*>(buffer);
     for (int i = 0; i < samples; ++i) {
         sound.push_back(in[i * channels]);
@@ -179,7 +189,7 @@ bool run(const std::string& game) {
     PinmameSetHandleMechanics(0);
     PinmameSetDmdMode(PINMAME_DMD_MODE_RAW);
     {
-        const std::lock_guard<std::mutex> hold(lock);
+        const std::lock_guard<Mutex> hold(lock);
         dots.clear();
         sound.clear();
         digits.clear();
@@ -190,7 +200,7 @@ bool run(const std::string& game) {
     if (!started) return false;
     // The machine starts on a thread of its own, and would forget switches set
     // before it has: the table's balls in the trough, for one.
-    std::unique_lock<std::mutex> hold(lock);
+    std::unique_lock<Mutex> hold(lock);
     stateChanged.wait_for(hold, std::chrono::seconds(10), [] { return emulating; });
     started = emulating;
     return started;
@@ -214,7 +224,7 @@ void stop() {
     if (!started) return;
     started = false;
     PinmameStop();  // which writes the machine's memory
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     dots.clear();
     sound.clear();
     digits.clear();
@@ -258,7 +268,7 @@ Changes changedStrings() {
 }
 
 bool display(std::vector<uint8_t>& out, int& width, int& height, unsigned& frame) {
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     if (digitsChanged) {
         drawDigits();
         digitsChanged = false;
@@ -274,14 +284,14 @@ bool display(std::vector<uint8_t>& out, int& width, int& height, unsigned& frame
 }
 
 std::vector<uint16_t> segments() {
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     std::vector<uint16_t> out;
     for (const auto& entry : digits) out.insert(out.end(), entry.second.segments.begin(), entry.second.segments.end());
     return out;
 }
 
 void mix(int16_t* stereo, int count, float volume) {
-    const std::lock_guard<std::mutex> hold(lock);
+    const std::lock_guard<Mutex> hold(lock);
     for (int i = 0; i < count * 2 && !sound.empty(); ++i) {
         stereo[i] = int16_t(std::clamp(int(stereo[i]) + int(float(sound.front()) * volume), -32768, 32767));
         sound.pop_front();

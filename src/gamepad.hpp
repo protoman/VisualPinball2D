@@ -11,6 +11,11 @@ class Gamepads {
 public:
     Controls controls;
 
+    // Whether a button event was made here, not by SDL. Its spare bytes hold the
+    // mark: SDL does not clear them in its own, so one byte set is not enough.
+    static bool ours(const SDL_Event& e) { return e.cbutton.padding1 == 0x5a && e.cbutton.padding2 == 0xc3; }
+    static void mark(SDL_Event& e) { e.cbutton.padding1 = 0x5a, e.cbutton.padding2 = 0xc3; }
+
     // The kind of a joystick, and which one of that kind it is.
     static std::string deviceName(SDL_JoystickID which) {
         SDL_Joystick* stick = SDL_JoystickFromInstanceID(which);
@@ -62,7 +67,7 @@ public:
             return chosen(e);
         // A joystick whose buttons were chosen speaks only through them.
         const bool pressed = e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP;
-        if (pressed && !e.cbutton.padding1 && controls.uses(deviceName(e.cbutton.which))) return false;
+        if (pressed && !ours(e) && controls.uses(deviceName(e.cbutton.which))) return false;
         if (e.type == SDL_CONTROLLERAXISMOTION && controls.uses(deviceName(e.caxis.which))) return false;
         if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
             if (SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cdevice.which))
@@ -103,7 +108,7 @@ private:
         e.cbutton.which = -1;
         e.cbutton.button = Uint8(button);
         e.cbutton.state = down ? SDL_PRESSED : SDL_RELEASED;
-        e.cbutton.padding1 = 1;
+        mark(e);
         return true;
     }
 
@@ -126,6 +131,8 @@ private:
                 button = across ? (back ? SDL_CONTROLLER_BUTTON_DPAD_LEFT : SDL_CONTROLLER_BUTTON_DPAD_RIGHT)
                                 : (back ? SDL_CONTROLLER_BUTTON_DPAD_UP : SDL_CONTROLLER_BUTTON_DPAD_DOWN);
             }
+            // Nor is a d-pad that reports as buttons, as the PS3's does.
+            if (button < 0 && source.kind == 'b') button = dpad(which, source.index);
             if (button < 0) continue;
             if (down) down_.insert(button);
             else down_.erase(button);
@@ -134,7 +141,7 @@ private:
             made.cbutton.which = which;
             made.cbutton.button = Uint8(button);
             made.cbutton.state = down ? SDL_PRESSED : SDL_RELEASED;
-            made.cbutton.padding1 = 1;  // ours
+            mark(made);
             if (first) out = made, first = false;
             else SDL_PushEvent(&made);
         }
@@ -143,17 +150,35 @@ private:
         return true;
     }
 
+    // The d-pad direction a joystick's button is by its layout, or -1.
+    static int dpad(SDL_JoystickID which, int index) {
+        SDL_GameController* pad = SDL_GameControllerFromInstanceID(which);
+        if (!pad) return -1;
+        for (const auto way : {SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN,
+                               SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT}) {
+            const SDL_GameControllerButtonBind bind = SDL_GameControllerGetBindForButton(pad, way);
+            if (bind.bindType == SDL_CONTROLLER_BINDTYPE_BUTTON && bind.value.button == index) return way;
+        }
+        return -1;
+    }
+
     static void open(int index) {
         // A joystick SDL has no layout for gets the common one. A layout can be
         // given in the SDL_GAMECONTROLLERCONFIG environment variable.
         if (!SDL_IsGameController(index)) {
             char guid[40];
             SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(index), guid, sizeof guid);
-            SDL_GameControllerAddMapping(
-                (std::string(guid) +
-                 ",Joystick,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,"
-                 "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,lefty:a1,")
-                    .c_str());
+#ifdef __PPU__
+            // The console's pad, by the numbers its SDL gives the buttons. The
+            // triggers stand for the magna saves.
+            const char* layout = ",PS3 Controller,a:b9,b:b10,x:b8,y:b11,leftshoulder:b13,rightshoulder:b12,"
+                                 "lefttrigger:b15,righttrigger:b14,back:b7,start:b4,leftstick:b6,rightstick:b5,"
+                                 "dpup:b3,dpright:b2,dpdown:b1,dpleft:b0,leftx:a0,lefty:a1,rightx:a2,righty:a3,";
+#else
+            const char* layout = ",Joystick,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,"
+                                 "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,lefty:a1,";
+#endif
+            SDL_GameControllerAddMapping((std::string(guid) + layout).c_str());
         }
         if (SDL_IsGameController(index) &&
             !SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(index)))
@@ -172,7 +197,7 @@ private:
         e.cbutton.which = which;
         e.cbutton.button = Uint8(button);
         e.cbutton.state = was ? SDL_RELEASED : SDL_PRESSED;
-        e.cbutton.padding1 = 1;
+        mark(e);
         return true;
     }
 

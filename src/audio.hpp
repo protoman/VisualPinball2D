@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <deque>
 #include <map>
-#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -21,6 +20,10 @@
 #include "table.hpp"
 
 struct Mix_Chunk;
+#include "lock.hpp"
+#ifdef __PPU__
+#include "ps3/thread.hpp"
+#endif
 #include <SDL_mixer.h>  // the name of its music type differs between versions
 struct SDL_Thread;
 struct SDL_semaphore;
@@ -71,12 +74,16 @@ private:
     std::vector<SoundRequest> waiting_;                 // for their sound
     std::deque<Sound*> wanted_;                         // for the thread
     std::vector<std::pair<Sound*, Mix_Chunk*>> ready_;  // from the thread
-    std::mutex queue_;                                  // guards those two
+    Lock queue_;                                        // guards those two
     SDL_semaphore* work_ = nullptr;
+#ifdef __PPU__
+    ps3::Thread thread_;
+#else
     SDL_Thread* thread_ = nullptr;
+#endif
     bool leaving_ = false;
     std::vector<Voice> voices_{kVoices};
-    std::mutex lock_;  // the voices are read on the audio thread
+    Lock lock_;        // the voices are read on the audio thread
     std::mt19937 random_{std::random_device{}()};
     std::string directory_;
     Mix_Music* music_ = nullptr;

@@ -47,3 +47,10 @@ int fnmatch(const char *pattern, const char *name, int flags) {
     }
     return *name != 0;
 }
+
+/* Asked by std::filesystem for how long a path may be. */
+long pathconf(const char *path, int name) {
+    (void)path;
+    (void)name;
+    return 1024;
+}

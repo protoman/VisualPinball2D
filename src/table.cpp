@@ -2,6 +2,8 @@
 // Streams are lists of tagged records: int32 length, 4-char tag, length-4 bytes.
 #include "table.hpp"
 #include "cfb.hpp"
+#include <iterator>
+#include <fstream>
 #include <utility>
 #include <tuple>
 #include <memory>
@@ -385,6 +387,22 @@ std::vector<uint8_t> Asset::bytes() const {
     }
 }
 
+bool neverDrawn(const std::string& name, bool additive) {
+    const std::string n = lower(name);
+    return additive || n == "playfield_mesh" || n.rfind("vr", 0) == 0 || n.rfind("pincab", 0) == 0 ||
+           n.rfind("lm_", 0) == 0 || n.find("ballshadow") != std::string::npos ||
+           (n.rfind("bm_", 0) == 0 && n.find("flip") != std::string::npos);
+}
+
+std::string smallerPicture(const std::string& tablePath, const std::string& image) {
+    const size_t dot = tablePath.rfind('.'), slash = tablePath.find_last_of("/\\");
+    const bool extension = dot != std::string::npos && (slash == std::string::npos || dot > slash);
+    std::string safe = lower(image);
+    for (char& c : safe)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_') c = '_';
+    return (extension ? tablePath.substr(0, dot) : tablePath) + ".pictures/" + safe + ".png";
+}
+
 Table loadTable(const std::string& path) {
     const auto shared = std::make_shared<const CompoundFile>(path);
     const CompoundFile& file = *shared;
@@ -464,6 +482,15 @@ Table loadTable(const std::string& path) {
         if (!file.has(name)) break;
         const auto data = file.read(name);
         if (data.size() >= 4) table.items.push_back(parseItem(data));
+        else continue;
+        // A model the ball passes through and nothing draws is only a burden: a
+        // baked table can hold a hundred MB of them. The playfield's own shapes
+        // the ball, so it stays unless the ball passes through it.
+        Item& item = table.items.back();
+        if (item.type == ItemType::Primitive && item.toy && neverDrawn(item.name, item.additive)) {
+            item.mesh = {};
+            item.frames = {};
+        }
     }
 
     for (int i = 0;; ++i) {
@@ -498,7 +525,16 @@ Table loadTable(const std::string& path) {
         if (image.data.empty() ||
             (!wanted.count(key) && !named && (script.empty() || image.data.size() > 4'000'000)))
             continue;
-        const Asset asset([shared, name] { return parseImage(shared->read(name)).data; }, image.data);
+        Asset asset([shared, name] { return parseImage(shared->read(name)).data; }, image.data);
+        const std::string smaller = smallerPicture(path, key);
+        const auto fromFile = [smaller] {
+            std::ifstream in(smaller, std::ios::binary);
+            return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        };
+        if (std::ifstream(smaller)) {
+            const std::vector<uint8_t> bytes = fromFile();
+            if (!bytes.empty()) asset = Asset(fromFile, bytes);
+        }
         if (key != lower(table.playfieldImage)) {
             table.images[key] = asset;
             continue;

@@ -31,7 +31,9 @@ DmdView::DmdView(SDL_Renderer* renderer, std::string tableFolder)
 
 DmdView::~DmdView() {
     for (auto& [name, loading] : clips_) {
+#ifndef __PPU__
         if (loading.coming.valid()) loading.coming.wait();
+#endif
         SDL_DestroyTexture(loading.texture);
     }
     SDL_DestroyTexture(canvas_);
@@ -71,7 +73,7 @@ void DmdView::clip(const FlexActor& a, const SDL_FRect& box, float zoom, float f
         if (!files.empty()) {
             const int wide = width_, high = height_, frameMs = a.frameMs;
             const bool sequence = !a.frames.empty();
-            found->second.coming = std::async(std::launch::async, [files, wide, high, frameMs, sequence] {
+            const auto read = [files, wide, high, frameMs, sequence] {
                 auto out = std::make_shared<Clip>();
                 for (const std::string& path : files) {
                     IMG_Animation* movie = IMG_LoadAnimation(path.c_str());
@@ -96,12 +98,19 @@ void DmdView::clip(const FlexActor& a, const SDL_FRect& box, float zoom, float f
                     if (movie) IMG_FreeAnimation(movie);
                 }
                 return out;
-            });
+            };
+#ifdef __PPU__
+            found->second.clip = read();  // no second thread there yet
+#else
+            found->second.coming = std::async(std::launch::async, read);
+#endif
         }
     }
     Loading& l = found->second;
     const Uint64 now = SDL_GetTicks64();
+#ifndef __PPU__
     if (l.coming.valid() && l.coming.wait_for(std::chrono::seconds(0)) == std::future_status::ready) l.clip = l.coming.get();
+#endif
     // One that went out of sight starts again from its beginning.
     if (now - l.used > 250) l.at = 0;
     else if (!a.paused) l.at += double(now - l.used) * a.speed;

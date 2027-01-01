@@ -31,7 +31,9 @@ struct SDL_Texture {
 
 namespace {
 constexpr int kBuffers = 2;
-constexpr Uint32 kCommands = 0x100000, kHost = 32 * 0x100000;
+// The list of what the chip is to do, and the main memory it can read: the console
+// has little to spare.
+constexpr Uint32 kCommands = 0x80000, kHost = 2 * 0x100000;
 constexpr Uint32 kVertexBytes = 8 * 0x100000;
 constexpr u8 kLabel = 64;  // the first of those left to programs
 
@@ -145,6 +147,19 @@ void setBlend(SDL_Renderer* r, SDL_BlendMode mode) {
 }
 
 // Draws triangles, three vertices each, given in pixels of the view.
+// Into graphics memory, a word at a time. It may not go through memcpy, which
+// clears whole cache lines first when there is much to copy: that memory is not
+// cached, and what is written comes out blank.
+void store(void* to, const void* from, size_t bytes) {
+    volatile uint32_t* out = static_cast<volatile uint32_t*>(to);
+    const uint8_t* in = static_cast<const uint8_t*>(from);
+    for (size_t i = 0; i < bytes / 4; ++i) {
+        uint32_t word;
+        __builtin_memcpy(&word, in + i * 4, 4);
+        out[i] = word;
+    }
+}
+
 int triangles(SDL_Renderer* r, SDL_Texture* texture, const SDL_Vertex* vertices, const int* indices, int count,
               SDL_BlendMode blend, SDL_Color mod) {
     count -= count % 3;
@@ -237,7 +252,7 @@ bool program(const void* binary, Program& out) {
     rsxFragmentProgramGetUCode(out.program, &code, &size);
     void* held = rsxMemalign(64, size);
     if (!held) return false;
-    std::memcpy(held, code, size);
+    store(held, code, (size + 3) & ~3u);
     rsxAddressToOffset(held, &out.offset);
     return true;
 }
@@ -338,7 +353,12 @@ SDL_Texture* ps3CreateTexture(SDL_Renderer* r, Uint32 format, int access, int w,
         return nullptr;
     }
     const Uint32 pitch = (Uint32(w) * 4 + 63) & ~63u;  // what can be drawn on needs this
-    uint8_t* pixels = static_cast<uint8_t*>(rsxMemalign(64, pitch * Uint32(h)));
+    // What is drawn onto has whole pages to itself: the emulator follows drawing
+    // by the page, and a picture sharing one with it came out blank.
+    const bool drawnOn = access == SDL_TEXTUREACCESS_TARGET;
+    const Uint32 align = drawnOn ? 4096 : 64;
+    const Uint32 bytes = drawnOn ? (pitch * Uint32(h) + 4095) & ~4095u : pitch * Uint32(h);
+    uint8_t* pixels = static_cast<uint8_t*>(rsxMemalign(align, bytes));
     if (!pixels) {
         SDL_SetError("out of graphics memory");
         return nullptr;
@@ -367,8 +387,8 @@ int ps3UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels, i
     const SDL_Rect to = rect ? *rect : all;
     if (t->busy) finish(only);
     for (int y = 0; y < to.h; ++y)
-        std::memcpy(t->pixels + Uint32(to.y + y) * t->pitch + to.x * 4,
-                    static_cast<const uint8_t*>(pixels) + y * pitch, size_t(to.w) * 4);
+        store(t->pixels + Uint32(to.y + y) * t->pitch + to.x * 4,
+              static_cast<const uint8_t*>(pixels) + y * pitch, size_t(to.w) * 4);
     return 0;
 }
 

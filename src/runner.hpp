@@ -1,6 +1,60 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
 // Steps a game on a second processor core, while the frame before is drawn.
 #pragma once
+#ifdef __PPU__
+#include <SDL.h>
+#include "game.hpp"
+#include "ps3/thread.hpp"
+
+class Runner {
+public:
+    Runner() { thread_.start(&Runner::run, this, "game", 0x100000); }
+    ~Runner() {
+        if (!thread_.running()) return;
+        quit_ = true;
+        go_.post();
+        thread_.join();
+    }
+    Runner(const Runner&) = delete;
+    Runner& operator=(const Runner&) = delete;
+
+    // The game is the runner's until wait() returns.
+    void start(Game& game, int steps) {
+        game_ = &game;
+        steps_ = steps;
+        if (thread_.running()) go_.post();
+        else step();
+    }
+    // Returns how long the steps took, in performance counts.
+    Uint64 wait() {
+        if (thread_.running()) done_.wait();
+        return spent_;
+    }
+
+private:
+    void step() {
+        const Uint64 started = SDL_GetPerformanceCounter();
+        for (int i = 0; i < steps_; ++i) game_->step();
+        spent_ = SDL_GetPerformanceCounter() - started;
+    }
+    static void run(void* self) {
+        Runner& r = *static_cast<Runner*>(self);
+        for (;;) {
+            r.go_.wait();
+            if (r.quit_) return;
+            r.step();
+            r.done_.post();
+        }
+    }
+
+    ps3::Signal go_, done_;  // which also order what is written between them
+    ps3::Thread thread_;
+    Game* game_ = nullptr;
+    int steps_ = 0;
+    bool quit_ = false;
+    Uint64 spent_ = 0;
+};
+#else
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -71,3 +125,4 @@ private:
     bool quit_ = false;
     std::thread thread_;
 };
+#endif

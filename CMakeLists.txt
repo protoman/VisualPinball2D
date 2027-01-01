@@ -59,6 +59,7 @@ ExternalProject_Add(libwinevbs_build
              "-DCMAKE_SHARED_LINKER_FLAGS=${VBS_EXPORTS}"
              -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} ${TOOLCHAIN_ARG}
   PATCH_COMMAND ${CMAKE_COMMAND} -DSOURCE=${VBS_SOURCE} -P ${CMAKE_SOURCE_DIR}/cmake/sandbox-vbs.cmake
+  COMMAND ${CMAKE_COMMAND} -DSOURCE=${VBS_SOURCE} -P ${CMAKE_SOURCE_DIR}/cmake/trim-vbs.cmake
   BUILD_BYPRODUCTS ${VBS_LIBRARY} ${VBS_IMPORT}
   INSTALL_COMMAND "")
 add_library(winevbs ${VBS_KIND} IMPORTED)
@@ -152,6 +153,9 @@ add_test(NAME physics COMMAND test_physics)
 add_executable(test_script tests/test_script.cpp)
 target_link_libraries(test_script PRIVATE game)
 add_test(NAME script COMMAND test_script)
+# Smaller copies of large pictures, for machines short of memory.
+add_executable(shrink-pictures EXCLUDE_FROM_ALL tools/shrink-pictures.cpp)
+target_link_libraries(shrink-pictures PRIVATE core PkgConfig::SDL)
 # Plays a table with no picture, for trying a new machine; not a test.
 add_executable(probe tests/probe.cpp)
 target_link_libraries(probe PRIVATE game)

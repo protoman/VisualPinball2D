@@ -23,6 +23,9 @@
 #include "table.hpp"
 #include "runner.hpp"
 #include "view.hpp"
+#ifdef __PPU__
+#include "ps3/home.hpp"
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -139,7 +142,11 @@ struct Settings {
         std::fclose(f);
     }
 
+#ifdef __PPU__
+    static bool full(SDL_Window*) { return true; }  // the console has nothing else
+#else
     static bool full(SDL_Window* window) { return SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN; }
+#endif
     static bool fixed(SDL_Window* window) { return full(window) || (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED); }
 
     static SDL_Rect screen(SDL_Window* window) {
@@ -637,7 +644,7 @@ bool play(SDL_Renderer* renderer, const Table& table, const fs::path& file, cons
                 const bool down = e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN;
                 const bool holding =
                     pad ? pads.held(SDL_CONTROLLER_BUTTON_BACK) ||
-                              (!e.cbutton.padding1 &&
+                              (!Gamepads::ours(e) &&
                                SDL_GameControllerGetButton(SDL_GameControllerFromInstanceID(e.cbutton.which),
                                                            SDL_CONTROLLER_BUTTON_BACK) != 0)
                         : SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_V] != 0;
@@ -818,6 +825,13 @@ int main(int argc, char** argv) {
     bool fullscreen = false, info = false;
     int width = 450, height = 1000;
     bool sized = false;
+#ifdef __PPU__
+    std::vector<std::string> given = ps3::arguments(argc, argv);
+    std::vector<char*> pointers;
+    for (std::string& a : given) pointers.push_back(&a[0]);
+    argc = int(pointers.size());
+    argv = pointers.data();
+#endif
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--fullscreen")) fullscreen = true;
         else if (!std::strcmp(argv[i], "--info")) info = true;
@@ -850,6 +864,9 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#ifdef __PPU__
+    if (path.empty()) path = ps3::tables();
+#endif
     const bool menu = path.empty() || fs::is_directory(path, error);
     std::vector<fs::path> tables;
     if (menu) tables = findTables(path.empty() ? "tables" : path);
@@ -862,15 +879,29 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: %s\n", e.what());
             return e.what();
         }
-        std::printf("%s: %.0fx%.0f, %zu items, script %zu bytes, playfield '%s' %zu bytes\n",
-                    file.filename().c_str(), table.right - table.left, table.bottom - table.top, table.items.size(),
-                    table.script.size(), table.playfieldImage.c_str(), table.playfield.size());
+        std::printf("%s: %.0fx%.0f, %u items, script %u bytes, playfield '%s' %u bytes\n",
+                    file.filename().c_str(), table.right - table.left, table.bottom - table.top, unsigned(table.items.size()),
+                    unsigned(table.script.size()), table.playfieldImage.c_str(), unsigned(table.playfield.size()));
         std::fflush(stdout);
         return {};
     };
     Table single;
     if (!menu && info) return load(path, single).empty() ? 0 : 1;
 
+#ifdef __PPU__
+    // The screen is set up by our own renderer, and SDL's video is left alone.
+    if (SDL_Init(SDL_INIT_GAMECONTROLLER) != 0) {
+        std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window* const window = nullptr;
+    SDL_Renderer* renderer = ps3CreateRenderer();
+    if (!renderer) {
+        std::fprintf(stderr, "screen: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+#else
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return 1;
@@ -885,6 +916,8 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
+
+#endif
 
     int status = 0;
     Settings settings;

@@ -25,6 +25,18 @@ struct Mesh {
 
 struct FrameVertex { float x, y, z, nx, ny, nz; };  // of an animated model
 
+// Whether a model of this name is never drawn: the cabinet and room that are only
+// there for virtual reality; the glow overlay a baked table lays per lamp over
+// its base picture ("BM_"), as lamps are lit our own way; ball shadows, as we
+// draw our own; light overlays, which painted normally are black sheets; and
+// baked flippers, which would stand still beside the ones we move.
+bool neverDrawn(const std::string& name, bool additive);
+
+// Where a smaller copy of a table's picture may lie, made by shrink-pictures for
+// machines too small for the table's own: beside the table, in the folder named
+// after it with ".pictures" for ".vpx".
+std::string smallerPicture(const std::string& tablePath, const std::string& image);
+
 struct Material {
     uint32_t color = 0x00808080;  // 0x00BBGGRR
     float opacity = 1;            // only applies when the material enables it

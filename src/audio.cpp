@@ -112,10 +112,14 @@ Audio::Audio(const Table& table, bool tight) : directory_(table.directory) {
         else if (budget_ && held_ + chunk->alen > budget_ / 2) Mix_FreeChunk(chunk);  // left for later
         else keep(sound, chunk);
     }
-    logfile::line("sounds: %zu, %zu MB unpacked%s", sounds_.size(), held_ >> 20, budget_ ? ", the rest as needed" : "");
+    logfile::line("sounds: %u, %u MB unpacked%s", unsigned(sounds_.size()), unsigned(held_ >> 20), budget_ ? ", the rest as needed" : "");
     if (budget_) {
         work_ = SDL_CreateSemaphore(0);
+#ifdef __PPU__
+        if (work_) thread_.start([](void* self) { Audio::unpack(self); }, this, "sounds", 0x40000);
+#else
         thread_ = work_ ? SDL_CreateThread(&Audio::unpack, "sounds", this) : nullptr;
+#endif
     }
     Mix_SetPostMix(&Audio::mix, this);
 }
@@ -124,13 +128,22 @@ Audio::~Audio() {
     if (!open_) return;
     Mix_SetPostMix(nullptr, nullptr);
     stop();
-    if (thread_) {
+#ifdef __PPU__
+    const bool unpacking = thread_.running();
+#else
+    const bool unpacking = thread_ != nullptr;
+#endif
+    if (unpacking) {
         {
-            const std::lock_guard<std::mutex> hold(queue_);
+            const std::lock_guard<Lock> hold(queue_);
             leaving_ = true;
         }
         SDL_SemPost(work_);
+#ifdef __PPU__
+        thread_.join();
+#else
         SDL_WaitThread(thread_, nullptr);
+#endif
     }
     if (work_) SDL_DestroySemaphore(work_);
     for (auto& [sound, chunk] : ready_)
@@ -144,7 +157,7 @@ Audio::~Audio() {
 void Audio::stop() {
     if (!open_) return;
     {
-        const std::lock_guard<std::mutex> hold(lock_);
+        const std::lock_guard<Lock> hold(lock_);
         for (Voice& v : voices_) v.sound = nullptr;
     }
     waiting_.clear();
@@ -159,7 +172,7 @@ void Audio::pause(bool paused) {
     {
         // Held only for the flag: SDL_mixer takes the audio lock, which the
         // mixing thread holds while it waits for this one.
-        const std::lock_guard<std::mutex> hold(lock_);
+        const std::lock_guard<Lock> hold(lock_);
         paused_ = paused;
     }
     if (paused) Mix_PauseMusic();
@@ -169,7 +182,7 @@ void Audio::pause(bool paused) {
 void Audio::setVolume(float effects, float music) {
     if (!open_) return;
     {
-        const std::lock_guard<std::mutex> hold(lock_);  // not held for SDL_mixer
+        const std::lock_guard<Lock> hold(lock_);  // not held for SDL_mixer
         effectsLevel_ = effects;
         musicLevel_ = music;
     }
@@ -213,14 +226,14 @@ int Audio::unpack(void* audio) {
         SDL_SemWait(self.work_);
         Sound* sound = nullptr;
         {
-            const std::lock_guard<std::mutex> hold(self.queue_);
+            const std::lock_guard<Lock> hold(self.queue_);
             if (self.leaving_) return 0;
             if (self.wanted_.empty()) continue;
             sound = self.wanted_.front();
             self.wanted_.pop_front();
         }
         Mix_Chunk* chunk = decode(sound->file->bytes(), self.halvings_);
-        const std::lock_guard<std::mutex> hold(self.queue_);
+        const std::lock_guard<Lock> hold(self.queue_);
         self.ready_.push_back({sound, chunk});
     }
 }
@@ -232,7 +245,7 @@ void Audio::keep(Sound& sound, Mix_Chunk* chunk) {
     held_ += chunk->alen;
     std::vector<Mix_Chunk*> dropped;
     while (budget_ && held_ > budget_) {
-        const std::lock_guard<std::mutex> hold(lock_);
+        const std::lock_guard<Lock> hold(lock_);
         // Long ones go first. A long one coming in never pushes out effects:
         // those are wanted at once, so it may go over the budget by itself.
         Sound* oldest[2] = {nullptr, nullptr};  // short, long
@@ -258,7 +271,7 @@ void Audio::keep(Sound& sound, Mix_Chunk* chunk) {
 void Audio::collect() {
     std::vector<std::pair<Sound*, Mix_Chunk*>> ready;
     {
-        const std::lock_guard<std::mutex> hold(queue_);
+        const std::lock_guard<Lock> hold(queue_);
         ready.swap(ready_);
     }
     for (auto& [sound, chunk] : ready) {
@@ -274,7 +287,7 @@ void Audio::collect() {
 }
 
 void Audio::start(const SoundRequest& r, Sound& sound) {
-    const std::lock_guard<std::mutex> hold(lock_);
+    const std::lock_guard<Lock> hold(lock_);
     Voice* voice = nullptr;
     for (Voice& v : voices_)
         if (v.sound && v.name == r.name) {
@@ -315,12 +328,16 @@ void Audio::play(const std::vector<SoundRequest>& requests) {
                            waiting_.end());
         if (sound.chunk || r.stop) {
             start(r, sound);
+#ifdef __PPU__
+        } else if (thread_.running()) {
+#else
         } else if (thread_) {
+#endif
             waiting_.push_back(r);
             if (!sound.asked) {
                 sound.asked = true;
                 {
-                    const std::lock_guard<std::mutex> hold(queue_);
+                    const std::lock_guard<Lock> hold(queue_);
                     wanted_.push_back(&sound);
                 }
                 SDL_SemPost(work_);
@@ -334,7 +351,7 @@ void Audio::mix(void* audio, uint8_t* stream, int bytes) {
     Audio& self = *static_cast<Audio*>(audio);
     int16_t* out = reinterpret_cast<int16_t*>(stream);
     const int frames = bytes / 4;
-    const std::lock_guard<std::mutex> hold(self.lock_);
+    const std::lock_guard<Lock> hold(self.lock_);
     if (self.paused_) return;
     rom::mix(out, frames, self.effectsLevel_);  // the machine's own sound
     for (Voice& v : self.voices_) {

@@ -81,10 +81,21 @@ SDL_Surface* shrink(SDL_Surface* from, int w, int h) {
     return to;
 }
 
+// A picture's pixels. Where memory is very short it comes already shrunk towards
+// the size wanted, never having been held whole.
+SDL_Surface* loadPicture(const std::vector<uint8_t>& file, int limit) {
+#ifdef __PPU__
+    return ps3LoadPicture(file.data(), int(file.size()), limit);
+#else
+    (void)limit;
+    return IMG_Load_RW(SDL_RWFromConstMem(file.data(), int(file.size())), 1);
+#endif
+}
+
 SDL_Texture* loadTexture(SDL_Renderer* renderer, const std::vector<uint8_t>& file, int limit,
                          float gamma = 1) {
     if (file.empty()) return nullptr;
-    SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(file.data(), int(file.size())), 1);
+    SDL_Surface* raw = loadPicture(file, limit);
     if (!raw) { SDL_Log("playfield image: %s", IMG_GetError()); return nullptr; }
     const float k = std::min(1.f, float(limit) / std::max(raw->w, raw->h));
     const int w = std::max(1, int(raw->w * k)), h = std::max(1, int(raw->h * k));
@@ -975,7 +986,7 @@ void View::makeChrome() {
 
     if (table_.playfield.empty()) return;
     const std::vector<uint8_t> file = table_.playfield.bytes();
-    SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(file.data(), int(file.size())), 1);
+    SDL_Surface* raw = loadPicture(file, 512);  // it is only averaged, coarsely
     if (!raw) return;
     SDL_Surface* rgba = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
     SDL_FreeSurface(raw);

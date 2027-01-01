@@ -31,8 +31,12 @@ static inline void freelocale(locale_t locale) { (void)locale; }
 /* Its C++ library leaves out std:: forms of some maths. Only those we use: the
    rest would ask for functions the C library does not have. */
 #include <cmath>
+#include <cstdlib>
 namespace std {
 using ::lround;
+using ::_Exit;
+inline float remainder(float a, float b) { return ::remainderf(a, b); }
+inline double remainder(double a, double b) { return ::remainder(a, b); }
 inline float hypot(float a, float b) { return ::hypotf(a, b); }
 inline double hypot(double a, double b) { return ::hypot(a, b); }
 }

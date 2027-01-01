@@ -43,6 +43,27 @@ More tables go in the share folder `vxpinball/tables`. Restart the Pi, or
 EmulationStation, to see the menu entry. Large tables load more slowly, and
 those that would not fit in memory load with smaller pictures and plainer sound.
 
+## PlayStation 3 (experimental)
+
+`tools/build-ps3.sh` makes `build-ps3/vxpinball.pkg`, for a console that can
+run homebrew. It needs Docker, the ps3dev toolchain (`PS3DEV`) and a desktop
+build in `build/`. It has been tried only in the RPCS3 emulator, never on a
+console, so its speed there is unknown.
+
+Tables go in the installed game's `USRDIR/tables`, or in `vxpinball/tables` on
+a USB stick; the helper scripts go in `USRDIR/scripts`, and ROMs in
+`USRDIR/roms` or the stick's `vxpinball/roms`. PinMAME is built in, without the
+Pinball 2000 and Spike 1 machines, which the console could not run.
+
+A table whose pictures are too large to unpack on the console (a white table,
+as a lossless WebP picture of 7000 pixels makes) needs smaller copies, made on
+a PC:
+
+    cmake --build build --target shrink-pictures
+    build/shrink-pictures tables/name.vpx
+
+Copy the `name.pictures` folder beside the table. The table file is not changed.
+
 ## Tables with a ROM
 
 Some tables run the program of the real machine under PinMAME. Put its ROM set,

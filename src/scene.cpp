@@ -376,18 +376,9 @@ struct Builder {
     }
 
     void primitive(const Item& it) {
-        if (it.mesh.vertices.empty() || lower(it.name) == "playfield_mesh") return;
-        // The cabinet and room that are only there for virtual reality.
+        if (it.mesh.vertices.empty() || neverDrawn(it.name, it.additive)) return;
         const std::string name = lower(it.name);
-        if (name.rfind("vr", 0) == 0 || name.rfind("pincab", 0) == 0) return;
-        // Baked tables lay a glow overlay per lamp over the base picture ("BM_");
-        // lamps are lit our own way.
-        if (name.rfind("lm_", 0) == 0) return;
-        if (name.find("ballshadow") != std::string::npos) return;  // we draw our own
-        if (it.additive) return;  // a light overlay; painted normally it is a black sheet
-        // Baked flippers would stand still beside the ones we move.
         const bool baked = name.rfind("bm_", 0) == 0;
-        if (baked && name.find("flip") != std::string::npos) return;
         // A baked model holds parts from under the playfield too, which must not
         // be painted over it.
         const bool under = baked && name.find("playfield") == std::string::npos;

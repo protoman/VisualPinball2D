@@ -33,7 +33,9 @@ private:
         ~Clip();
     };
     struct Loading {
-        std::future<std::shared_ptr<Clip>> coming;
+#ifndef __PPU__
+        std::future<std::shared_ptr<Clip>> coming;  // read on another thread
+#endif
         std::shared_ptr<Clip> clip;
         SDL_Texture* texture = nullptr;
         int shown = -1, seeks = 0;

@@ -4,6 +4,9 @@
 // altogether.
 #pragma once
 #include <SDL.h>
+#ifdef __PPU__
+#include <malloc.h>
+#endif
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +58,13 @@ inline long used() { return 0; }
 inline long free() { return long(memory().ullAvailPhys >> 20); }
 inline long total() { return long(memory().ullTotalPhys >> 20); }
 inline long swap() { return long(memory().ullAvailPageFile >> 20); }
+#elif defined(__PPU__)
+// The console gives a program about 200 of its 256 MB, and says nothing of what
+// is left.
+inline long used() { return long(static_cast<unsigned>(mallinfo().uordblks) >> 20); }  // of the heap
+inline long free() { return -1; }
+inline long total() { return 256; }
+inline long swap() { return 0; }
 #else
 inline long used() { return figure("/proc/self/status", "VmRSS:") / 1024; }          // MB
 inline long free() { return figure("/proc/meminfo", "MemAvailable:") / 1024; }       // MB

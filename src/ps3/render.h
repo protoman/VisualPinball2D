@@ -6,12 +6,36 @@
 // for surfaces, sound and controllers.
 #pragma once
 #include <SDL.h>
+#include <SDL_image.h>
 
 typedef struct SDL_Vertex {  // as SDL 2.0.18 has it
     SDL_FPoint position;
     SDL_Color color;
     SDL_FPoint tex_coord;
 } SDL_Vertex;
+
+// Newer than its SDL.
+inline Uint64 SDL_GetTicks64() { return SDL_GetTicks(); }
+#define SDL_SoftStretchLinear SDL_SoftStretch
+// A picture from its file's bytes, shrunk as it is read towards the limit.
+SDL_Surface* ps3LoadPicture(const void* file, int size, int limit);
+// As IMG_Load_RW, reading WebP besides.
+SDL_Surface* ps3LoadImage(SDL_RWops*, int close);
+// The console's SDL counts pads but never says that one has appeared, and what
+// opens them waits to be told.
+inline int ps3PollEvent(SDL_Event* e) {
+    static int told = 0;
+    if (SDL_NumJoysticks() > told) {
+        SDL_Event added;
+        SDL_memset(&added, 0, sizeof added);
+        added.type = SDL_JOYDEVICEADDED;
+        added.jdevice.which = told++;
+        SDL_PushEvent(&added);
+    }
+    return SDL_PollEvent(e);
+}
+// There is no window.
+inline SDL_Window* ps3RenderGetWindow(SDL_Renderer*) { return nullptr; }
 
 // Sets the screen up; SDL's video is not to be started. Null if it cannot.
 SDL_Renderer* ps3CreateRenderer();
@@ -48,7 +72,10 @@ int ps3RenderFlush(SDL_Renderer*);
 void ps3RenderPresent(SDL_Renderer*);
 
 #ifndef VXPINBALL_PS3_RENDERER
+#define IMG_Load_RW ps3LoadImage
 #define SDL_DestroyRenderer ps3DestroyRenderer
+#define SDL_RenderGetWindow ps3RenderGetWindow
+#define SDL_PollEvent ps3PollEvent
 #define SDL_GetRendererInfo ps3GetRendererInfo
 #define SDL_GetRendererOutputSize ps3GetRendererOutputSize
 #define SDL_CreateTexture ps3CreateTexture
