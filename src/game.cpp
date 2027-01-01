@@ -1516,6 +1516,9 @@ struct Game::Script : public IActiveScriptSite {
         error->GetSourcePosition(&context, &line, &column);
         std::string text = "line " + std::to_string(line + 1) + ": " +
                            (info.bstrDescription ? narrow(info.bstrDescription) : "unknown error");
+        BSTR source = nullptr;  // not every error knows its line
+        if (SUCCEEDED(error->GetSourceLineText(&source)) && source) text += " in: " + narrow(source).substr(0, 200);
+        SysFreeString(source);
         ++errors;
         if (reported.insert(text).second) std::fprintf(stderr, "script error, %s\n", text.c_str());
         SysFreeString(info.bstrDescription);

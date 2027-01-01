@@ -1,0 +1,20 @@
+# PlayStation 3 (PSL1GHT) cross toolchain. PS3DEV in the environment says where
+# ps3dev is. Needs the nightly of December 2026 or later: the ones before hung
+# on a program that used C++ exceptions.
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR ppu)
+set(PS3 TRUE)
+set(PS3DEV "$ENV{PS3DEV}")
+set(CMAKE_C_COMPILER ${PS3DEV}/ppu/bin/ppu-gcc)
+set(CMAKE_CXX_COMPILER ${PS3DEV}/ppu/bin/ppu-g++)
+set(CMAKE_AR ${PS3DEV}/ppu/bin/ppu-ar CACHE FILEPATH "")
+set(CMAKE_RANLIB ${PS3DEV}/ppu/bin/ppu-ranlib CACHE FILEPATH "")
+set(flags "-mcpu=cell -mhard-float -D_GLIBCXX11_USE_C99_STDIO -D_GLIBCXX_USE_C99_STDIO -D_POSIX_TIMERS -D_POSIX_MONOTONIC_CLOCK -ffunction-sections -fdata-sections -I${PS3DEV}/ppu/include -I${PS3DEV}/portlibs/ppu/include -include ${CMAKE_CURRENT_LIST_DIR}/compat/ps3compat.h")
+set(CMAKE_C_FLAGS_INIT "${flags}")
+set(CMAKE_CXX_FLAGS_INIT "${flags}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,--gc-sections -L${PS3DEV}/ppu/lib -L${PS3DEV}/portlibs/ppu/lib")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_FIND_ROOT_PATH ${PS3DEV} ${PS3DEV}/portlibs/ppu)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)

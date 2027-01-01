@@ -13,3 +13,5 @@ backglass/
 build-linux/
 dist/
 build-win/
+build-be/
+build-ps3/

@@ -37,29 +37,6 @@ int detail(SDL_Renderer* renderer, int wanted, bool tight) {
     return small && tight ? fit * 2 / 3 : fit;
 }
 
-// The width and height of a picture, from its header alone.
-SDL_Point pictureSize(const std::vector<uint8_t>& d) {
-    const auto byte = [&](size_t i) { return i < d.size() ? int(d[i]) : 0; };
-    const auto big = [&](size_t i, int n) { int v = 0; for (int k = 0; k < n; ++k) v = v << 8 | byte(i + size_t(k)); return v; };
-    const auto little = [&](size_t i, int n) { int v = 0; for (int k = n - 1; k >= 0; --k) v = v << 8 | byte(i + size_t(k)); return v; };
-    const auto is = [&](size_t at, const char* what) { return d.size() >= at + 4 && !std::memcmp(d.data() + at, what, 4); };
-    if (is(0, "\x89PNG")) return {big(16, 4), big(20, 4)};
-    if (is(8, "WEBP")) {
-        if (is(12, "VP8X")) return {little(24, 3) + 1, little(27, 3) + 1};
-        if (is(12, "VP8L")) return {(little(21, 4) & 0x3fff) + 1, (little(21, 4) >> 14 & 0x3fff) + 1};
-        return {little(26, 2) & 0x3fff, little(28, 2) & 0x3fff};
-    }
-    if (byte(0) == 'B' && byte(1) == 'M') return {little(18, 4), std::abs(little(22, 4))};
-    if (byte(0) == 0xff && byte(1) == 0xd8)
-        for (size_t i = 2; i + 9 < d.size();) {
-            const int marker = byte(i + 1);
-            if (byte(i) != 0xff) ++i;
-            else if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc)
-                return {big(i + 7, 2), big(i + 5, 2)};
-            else i += 2 + size_t(marker >= 0xd0 && marker <= 0xd9 ? 0 : big(i + 2, 2));
-        }
-    return {2048, 2048};
-}
 constexpr float kCachedPixels = 8e6f;    // of each cached layer
 // The tilt shortens the table's length and lifts whatever stands above it.
 constexpr float kTilt = 0.86f, kLift = 0.5f;
@@ -184,7 +161,7 @@ View::View(SDL_Renderer* renderer, const Table& table)
     tight_ = wontFit(needed);
     const char* coarse = std::getenv("VXPINBALL_COARSE");  // for testing: 1 or 0
     coarse_ = coarse ? std::atoi(coarse) != 0 : tight_ || logfile::total() < 1536;
-    playfield_ = loadTexture(renderer, table.playfield, detail(renderer, kPlayfieldTexture, tight_));
+    playfield_ = loadTexture(renderer, table.playfield.bytes(), detail(renderer, kPlayfieldTexture, tight_));
     for (const auto& [name, sharp] : needed) texture(name, sharp);
     loaded_ = true;
 }
@@ -245,8 +222,8 @@ bool View::wontFit(const std::map<std::string, bool>& needed) const {
     if (const char* set = std::getenv("VXPINBALL_TIGHT")) return std::atoi(set) != 0;
     const long free = logfile::free();
     if (free < 0) return false;
-    const auto bytes = [&](const std::vector<uint8_t>& data, int limit) {
-        const SDL_Point size = pictureSize(data);
+    const auto bytes = [&](const Asset& picture, int limit) {
+        const SDL_Point size{picture.width(), picture.height()};
         const double k = std::min(1.0, double(limit) / std::max({size.x, size.y, 1}));
         return double(size.x) * size.y * k * k * 4;
     };
@@ -260,7 +237,7 @@ bool View::wontFit(const std::map<std::string, bool>& needed) const {
     const long layers = long(3.0 * 4 * std::min(double(kCachedPixels), 4.0 * w * h) / 1048576);
     double sound = 0;  // unpacked, and kept at half the rate
     for (const auto& [name, data] : table_.sounds)
-        sound += data.size() * (data.size() > 4 && !std::memcmp(data.data(), "RIFF", 4) ? 0.5 : 5.0);
+        sound += data.size() * (data.size() > 4 && !std::memcmp(data.head().data(), "RIFF", 4) ? 0.5 : 5.0);
     const long sounds = std::min(long(sound / 1048576), kSounds);
     const long need = 2 * long(pictures / 1048576) + layers + sounds + kEngine;
     const bool tight = need + kSpare > free;
@@ -279,7 +256,7 @@ SDL_Texture* View::texture(const std::string& name, bool sharp) {
     const float gamma = name.rfind("vlm.", 0) == 0 ? 0.65f : 1.f;
     const int limit = sizeFor(name, sharp);
     SDL_Texture* loaded =
-        data == table_.images.end() ? nullptr : loadTexture(renderer_, data->second, limit, gamma);
+        data == table_.images.end() ? nullptr : loadTexture(renderer_, data->second.bytes(), limit, gamma);
     textures_[name] = loaded;
     if (loaded_ && loaded) logfile::line("picture %s read during play", name.c_str());
     return loaded;
@@ -997,7 +974,8 @@ void View::makeChrome() {
     }
 
     if (table_.playfield.empty()) return;
-    SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(table_.playfield.data(), int(table_.playfield.size())), 1);
+    const std::vector<uint8_t> file = table_.playfield.bytes();
+    SDL_Surface* raw = IMG_Load_RW(SDL_RWFromConstMem(file.data(), int(file.size())), 1);
     if (!raw) return;
     SDL_Surface* rgba = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
     SDL_FreeSurface(raw);

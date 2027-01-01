@@ -42,7 +42,7 @@ public:
 private:
     static constexpr size_t kVoices = 32;
     struct Sound {
-        const std::vector<uint8_t>* file = nullptr;  // the table's, packed
+        const Asset* file = nullptr;  // the table's, packed
         Mix_Chunk* chunk = nullptr;                  // unpacked, while kept
         float rate = 44100;  // as recorded; pitch is given in Hz of this
         uint64_t used = 0;   // when last asked for

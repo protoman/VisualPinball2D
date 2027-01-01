@@ -496,10 +496,9 @@ struct Builder {
     bool tableSized(const std::string& image) const {
         const auto found = table.images.find(image);
         if (found == table.images.end() || found->second.size() < 24) return false;
-        const std::vector<uint8_t>& d = found->second;
-        if (d[0] != 0x89 || d[1] != 'P') return false;  // PNG keeps its size at a fixed place
-        const auto number = [&](size_t at) { return d[at] << 24 | d[at + 1] << 16 | d[at + 2] << 8 | d[at + 3]; };
-        const int width = number(16), height = number(20);
+        const std::vector<uint8_t>& d = found->second.head();
+        if (d[0] != 0x89 || d[1] != 'P') return false;  // only PNG ones have turned out to matter
+        const int width = found->second.width(), height = found->second.height();
         return height >= 2000 && height > width * 3 / 2;
     }
     void lettering(const Item& it) {

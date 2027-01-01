@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
 // The parts of a .vpx table that a 2D player needs. Units are VP units, y down.
 #pragma once
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -98,6 +99,33 @@ struct Item {
     float alpha = 100;                     // flashers: opacity, percent
 };
 
+// A picture or sound of the table. It stays in the table's file until wanted:
+// a table carries hundreds of megabytes of them.
+class Asset {
+public:
+    Asset() = default;
+    Asset(std::vector<uint8_t> bytes);  // one held in memory
+    // One that fetch reads, which now is read for what is asked of it often.
+    Asset(std::function<std::vector<uint8_t>()> fetch, const std::vector<uint8_t>& now);
+
+    size_t size() const { return size_; }
+    bool empty() const { return !size_; }
+    const std::vector<uint8_t>& head() const { return head_; }  // its first bytes
+    // Of a picture; 2048 each if its header does not say.
+    int width() const { return width_; }
+    int height() const { return height_; }
+    // All of it; empty if it can no longer be read. Safe from any thread.
+    std::vector<uint8_t> bytes() const;
+
+private:
+    void describe(const std::vector<uint8_t>& d);
+
+    std::function<std::vector<uint8_t>()> fetch_;
+    std::vector<uint8_t> head_;
+    size_t size_ = 0;
+    int width_ = 0, height_ = 0;
+};
+
 struct Collection {
     std::string name;
     std::vector<std::string> items;
@@ -109,16 +137,16 @@ struct Table {
     float slope = 6.5f;  // tilt of the playfield, in degrees
     float difficulty = 0.2f;  // 0 to 1: how much of the parts' scatter applies
     std::string playfieldImage;            // name as stored in the table
-    std::vector<uint8_t> playfield;        // encoded file (PNG, JPEG, ...), may be empty
+    Asset playfield;                       // encoded file (PNG, JPEG, ...), may be empty
     std::string script;                    // VBScript source
     std::vector<Item> items;
     std::string name = "Table1";
     std::string directory = ".";  // where the file was loaded from
-    std::map<std::string, std::vector<uint8_t>> images;  // used by items, by lower-case name
+    std::map<std::string, Asset> images;  // used by items, by lower-case name
     std::map<std::string, Material> materials;           // by name
     std::map<std::string, Surface> surfaces;             // physics materials, by name
     std::vector<Collection> collections;
-    std::map<std::string, std::vector<uint8_t>> sounds;  // audio files, by lower-case name
+    std::map<std::string, Asset> sounds;  // audio files, by lower-case name
 };
 
 // Throws std::runtime_error if the file cannot be read.

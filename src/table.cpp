@@ -2,6 +2,9 @@
 // Streams are lists of tagged records: int32 length, 4-char tag, length-4 bytes.
 #include "table.hpp"
 #include "cfb.hpp"
+#include <utility>
+#include <tuple>
+#include <memory>
 #include <algorithm>
 #include <cctype>
 #include <cctype>
@@ -11,6 +14,16 @@
 #include <zlib.h>
 
 namespace {
+// Numbers in the file are little-endian, whatever the machine reading it is.
+uint32_t le32(const uint8_t* p) { return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
+
+float leFloat(const uint8_t* p) {
+    const uint32_t bits = le32(p);
+    float v;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+
 struct Record {
     char tag[5];
     const uint8_t* data;
@@ -18,14 +31,10 @@ struct Record {
 
     bool is(const char* t) const { return std::memcmp(tag, t, 4) == 0; }
     float f32(size_t at = 0) const {
-        float v = 0;
-        if (at + 4 <= size) std::memcpy(&v, data + at, 4);
-        return v;
+        return at + 4 <= size ? leFloat(data + at) : 0;
     }
     int32_t i32() const {
-        int32_t v = 0;
-        if (size >= 4) std::memcpy(&v, data, 4);
-        return v;
+        return size >= 4 ? int32_t(le32(data)) : 0;
     }
     Vec2 vec2() const { return {f32(0), f32(4)}; }
     // int32 byte count followed by 8-bit characters
@@ -58,8 +67,7 @@ public:
     Reader(const std::vector<uint8_t>& d, size_t start) : d_(d), pos_(start) {}
     bool next(Record& r) {
         if (pos_ + 8 > d_.size()) return false;
-        uint32_t len;
-        std::memcpy(&len, &d_[pos_], 4);
+        const uint32_t len = le32(&d_[pos_]);
         if (len < 4 || len > d_.size() - pos_ - 4) return false;
         std::memcpy(r.tag, &d_[pos_ + 4], 4);
         r.tag[4] = 0;
@@ -71,7 +79,7 @@ public:
     // Reads an int32-prefixed blob that follows a record (used by CODE).
     std::string blob() {
         uint32_t n = 0;
-        if (pos_ + 4 <= d_.size()) std::memcpy(&n, &d_[pos_], 4);
+        if (pos_ + 4 <= d_.size()) n = le32(&d_[pos_]);
         pos_ = std::min(pos_ + 4, d_.size());
         n = uint32_t(std::min<size_t>(n, d_.size() - pos_));
         std::string s(d_.begin() + pos_, d_.begin() + pos_ + n);
@@ -98,6 +106,19 @@ std::vector<T> inflate(const uint8_t* data, size_t size, size_t count) {
     if (uncompress(reinterpret_cast<Bytef*>(out.data()), &bytes, data, uLong(size)) != Z_OK ||
         bytes != count * sizeof(T))
         return {};
+    // In place: vertices are all floats, indices all 16 or 32-bit whole numbers.
+    uint8_t* raw = reinterpret_cast<uint8_t*>(out.data());
+    if constexpr (sizeof(T) == 2) {
+        for (size_t at = 0; at < bytes; at += 2) {
+            const uint16_t v = uint16_t(raw[at] | raw[at + 1] << 8);
+            std::memcpy(raw + at, &v, 2);
+        }
+    } else {
+        for (size_t at = 0; at < bytes; at += 4) {
+            const uint32_t v = le32(raw + at);
+            std::memcpy(raw + at, &v, 4);
+        }
+    }
     return out;
 }
 
@@ -124,9 +145,7 @@ Material parseMaterial(const Record& record, std::string& name, Surface& surface
 
 Item parseItem(const std::vector<uint8_t>& d) {
     Item item;
-    int32_t type = 0;
-    std::memcpy(&type, d.data(), 4);
-    item.type = ItemType(type);
+    item.type = ItemType(int32_t(le32(d.data())));
 
     Reader reader(d, 4);
     Record r;
@@ -253,12 +272,14 @@ Item parseItem(const std::vector<uint8_t>& d) {
 
 // A sound is three strings (name, original path, unused) and the audio. WAV
 // files are stored as their format and samples; others as the whole file.
-void parseSound(const std::vector<uint8_t>& d, Table& table) {
+struct Sound { std::string name; std::vector<uint8_t> data; };
+
+Sound parseSound(const std::vector<uint8_t>& d) {
     size_t at = 0;
     const auto number = [&](size_t bytes) {
         if (bytes > d.size() - at) throw std::runtime_error("truncated sound");
         uint32_t v = 0;
-        std::memcpy(&v, d.data() + at, bytes);
+        for (size_t i = 0; i < bytes; ++i) v |= uint32_t(d[at + i]) << (8 * i);
         at += bytes;
         return v;
     };
@@ -277,8 +298,7 @@ void parseSound(const std::vector<uint8_t>& d, Table& table) {
     for (std::string* s : {&name, &path})
         for (char& c : *s) c = char(std::tolower(static_cast<unsigned char>(c)));
     if (path.size() < 4 || path.compare(path.size() - 4, 4, ".wav") != 0) {
-        table.sounds[name] = block(number(4));
-        return;
+        return {name, block(number(4))};
     }
     const auto format = block(16);
     number(2);  // size of format extensions, not stored
@@ -297,7 +317,7 @@ void parseSound(const std::vector<uint8_t>& d, Table& table) {
     tag("data");
     word(uint32_t(samples.size()));
     wav.insert(wav.end(), samples.begin(), samples.end());
-    table.sounds[name] = std::move(wav);
+    return {name, std::move(wav)};
 }
 
 struct Image { std::string name; std::vector<uint8_t> data; };
@@ -316,10 +336,58 @@ Image parseImage(const std::vector<uint8_t>& d) {
     }
     return image;
 }
+
+// The width and height of a picture, from its header alone.
+std::pair<int, int> pictureSize(const std::vector<uint8_t>& d) {
+    const auto byte = [&](size_t i) { return i < d.size() ? int(d[i]) : 0; };
+    const auto big = [&](size_t i, int n) { int v = 0; for (int k = 0; k < n; ++k) v = v << 8 | byte(i + size_t(k)); return v; };
+    const auto little = [&](size_t i, int n) { int v = 0; for (int k = n - 1; k >= 0; --k) v = v << 8 | byte(i + size_t(k)); return v; };
+    const auto is = [&](size_t at, const char* what) { return d.size() >= at + 4 && !std::memcmp(d.data() + at, what, 4); };
+    if (is(0, "\x89PNG")) return {big(16, 4), big(20, 4)};
+    if (is(8, "WEBP")) {
+        if (is(12, "VP8X")) return {little(24, 3) + 1, little(27, 3) + 1};
+        if (is(12, "VP8L")) return {(little(21, 4) & 0x3fff) + 1, (little(21, 4) >> 14 & 0x3fff) + 1};
+        return {little(26, 2) & 0x3fff, little(28, 2) & 0x3fff};
+    }
+    if (byte(0) == 'B' && byte(1) == 'M') return {little(18, 4), std::abs(little(22, 4))};
+    if (byte(0) == 0xff && byte(1) == 0xd8)
+        for (size_t i = 2; i + 9 < d.size();) {
+            const int marker = byte(i + 1);
+            if (byte(i) != 0xff) ++i;
+            else if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc)
+                return {big(i + 7, 2), big(i + 5, 2)};
+            else i += 2 + size_t(marker >= 0xd0 && marker <= 0xd9 ? 0 : big(i + 2, 2));
+        }
+    return {2048, 2048};
+}
 }  // namespace
 
+Asset::Asset(std::vector<uint8_t> bytes) {
+    describe(bytes);
+    fetch_ = [held = std::make_shared<const std::vector<uint8_t>>(std::move(bytes))] { return *held; };
+}
+
+Asset::Asset(std::function<std::vector<uint8_t>()> fetch, const std::vector<uint8_t>& now) : fetch_(std::move(fetch)) {
+    describe(now);
+}
+
+void Asset::describe(const std::vector<uint8_t>& d) {
+    size_ = d.size();
+    head_.assign(d.begin(), d.begin() + std::min<size_t>(d.size(), 64));
+    std::tie(width_, height_) = pictureSize(d);
+}
+
+std::vector<uint8_t> Asset::bytes() const {
+    try {
+        return fetch_ ? fetch_() : std::vector<uint8_t>{};
+    } catch (const std::runtime_error&) {
+        return {};
+    }
+}
+
 Table loadTable(const std::string& path) {
-    const CompoundFile file(path);
+    const auto shared = std::make_shared<const CompoundFile>(path);
+    const CompoundFile& file = *shared;
     Table table;
     const size_t slash = path.find_last_of('/');
     if (slash != std::string::npos) table.directory = path.substr(0, slash);
@@ -348,9 +416,8 @@ Table loadTable(const std::string& path) {
                 const uint8_t* e = r.data + at;
                 const std::string name(e, std::find(e, e + kBase, 0));
                 Material m;
-                std::memcpy(&m.color, e + kBase, 4);
-                float opacity = 1;
-                std::memcpy(&opacity, e + kOpacity, 4);
+                m.color = le32(e + kBase);
+                const float opacity = leFloat(e + kOpacity);
                 if (e[kActive] & 1) m.opacity = opacity;
                 table.materials.emplace(name, m);  // a newer MATR entry wins
             }
@@ -368,9 +435,9 @@ Table loadTable(const std::string& path) {
             for (size_t at = 0; at + kEntry <= r.size; at += kEntry) {
                 const uint8_t* e = r.data + at;
                 Surface surface;
-                std::memcpy(&surface.elasticity, e + kValues, 4);
-                std::memcpy(&surface.falloff, e + kValues + 4, 4);
-                std::memcpy(&surface.friction, e + kValues + 8, 4);
+                surface.elasticity = leFloat(e + kValues);
+                surface.falloff = leFloat(e + kValues + 4);
+                surface.friction = leFloat(e + kValues + 8);
                 // Newer files leave rubbish here; theirs are in the MATR records.
                 if (surface.elasticity > 0.001f && surface.elasticity < 10)
                     table.surfaces.emplace(std::string(e, std::find(e, e + kValues, 0)), surface);
@@ -383,7 +450,10 @@ Table loadTable(const std::string& path) {
 
     for (int i = 0; file.has("GameStg/Sound" + std::to_string(i)); ++i) {
         try {
-            parseSound(file.read("GameStg/Sound" + std::to_string(i)), table);
+            const std::string stream = "GameStg/Sound" + std::to_string(i);
+            const Sound sound = parseSound(file.read(stream));
+            table.sounds[sound.name] = Asset([shared, stream] { return parseSound(shared->read(stream)).data; },
+                                             sound.data);
         } catch (const std::runtime_error&) {
             // One damaged sound is no reason to refuse the table.
         }
@@ -428,17 +498,18 @@ Table loadTable(const std::string& path) {
         if (image.data.empty() ||
             (!wanted.count(key) && !named && (script.empty() || image.data.size() > 4'000'000)))
             continue;
+        const Asset asset([shared, name] { return parseImage(shared->read(name)).data; }, image.data);
         if (key != lower(table.playfieldImage)) {
-            table.images[key] = std::move(image.data);
+            table.images[key] = asset;
             continue;
         }
         // Raised floors may show the playfield picture too.
         for (const Item& item : table.items)
             if (item.type == ItemType::Wall && item.visible && lower(item.image) == key) {
-                table.images[key] = image.data;
+                table.images[key] = asset;
                 break;
             }
-        table.playfield = std::move(image.data);
+        table.playfield = asset;
     }
     return table;
 }

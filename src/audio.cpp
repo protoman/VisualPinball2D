@@ -50,8 +50,8 @@ float recordedRate(const std::vector<uint8_t>& d) {
         return uint32_t(d[i]) | uint32_t(d[i + 1]) << 8 | uint32_t(d[i + 2]) << 16 | uint32_t(d[i + 3]) << 24;
     };
     uint32_t rate = 0;
-    if (d.size() > 28 && !std::memcmp(d.data(), "RIFF", 4) && !std::memcmp(d.data() + 12, "fmt ", 4)) rate = at(24);
-    else if (d.size() > 44 && !std::memcmp(d.data(), "OggS", 4) && !std::memcmp(d.data() + 29, "vorbis", 6)) rate = at(40);
+    if (d.size() >= 28 && !std::memcmp(d.data(), "RIFF", 4) && !std::memcmp(d.data() + 12, "fmt ", 4)) rate = at(24);
+    else if (d.size() >= 44 && !std::memcmp(d.data(), "OggS", 4) && !std::memcmp(d.data() + 29, "vorbis", 6)) rate = at(40);
     return rate >= 4000 && rate <= 192000 ? float(rate) : float(kRate);
 }
 
@@ -98,7 +98,7 @@ Audio::Audio(const Table& table, bool tight) : directory_(table.directory) {
     std::vector<std::pair<size_t, std::string>> bySize;
     for (const auto& [name, data] : table.sounds) {
         sounds_[name].file = &data;
-        sounds_[name].rate = recordedRate(data);
+        sounds_[name].rate = recordedRate(data.head());
         bySize.push_back({data.size(), name});
     }
     // With a budget, the shortest first, and only half of it: the rest is for
@@ -107,7 +107,7 @@ Audio::Audio(const Table& table, bool tight) : directory_(table.directory) {
     for (const auto& [size, name] : bySize) {
         if (budget_ && (held_ >= budget_ / 2 || size > kPackedEffect)) break;
         Sound& sound = sounds_[name];
-        Mix_Chunk* chunk = decode(*sound.file, halvings_);
+        Mix_Chunk* chunk = decode(sound.file->bytes(), halvings_);
         if (!chunk) std::fprintf(stderr, "cannot read sound '%s': %s\n", name.c_str(), Mix_GetError());
         else if (budget_ && held_ + chunk->alen > budget_ / 2) Mix_FreeChunk(chunk);  // left for later
         else keep(sound, chunk);
@@ -219,7 +219,7 @@ int Audio::unpack(void* audio) {
             sound = self.wanted_.front();
             self.wanted_.pop_front();
         }
-        Mix_Chunk* chunk = decode(*sound->file, self.halvings_);
+        Mix_Chunk* chunk = decode(sound->file->bytes(), self.halvings_);
         const std::lock_guard<std::mutex> hold(self.queue_);
         self.ready_.push_back({sound, chunk});
     }

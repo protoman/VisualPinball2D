@@ -1,0 +1,5 @@
+# What the PS3 cross toolchain (ps3dev, mounted from the host) needs to run,
+# and to build the script engine: see tools/build-ps3.sh.
+FROM ubuntu:26.04
+RUN apt-get update && apt-get install -y --no-install-recommends cmake make bison ca-certificates \
+    libgmp10 libmpfr6 libmpc3 libisl23 libzstd1 libssl3t64 zlib1g libncurses6 libexpat1 libelf1t64
