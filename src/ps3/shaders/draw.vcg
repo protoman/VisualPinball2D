@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-PinMAME-linking-exception
+// Takes positions in pixels of what is drawn on.
+void main(float2 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD0,
+          uniform float4 place,  // pixels to clip space: scale, then offset
+          out float4 oPosition : POSITION, out float4 oColor : COLOR, out float2 oUv : TEXCOORD0) {
+    oPosition = float4(position * place.xy + place.zw, 0.0, 1.0);
+    oColor = color;
+    oUv = uv;
+}

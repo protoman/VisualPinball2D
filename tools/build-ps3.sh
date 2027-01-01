@@ -13,9 +13,12 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e PS3DEV
         -DCMAKE_BUILD_TYPE=Release -DPLATFORM=ps3 -DBUILD_SHARED=OFF -DBUILD_STATIC=ON
     cmake --build build-ps3/vbs -j "$(nproc)" -- -k
     cmake -S cmake/ps3 -B build-ps3/cmake -DCMAKE_TOOLCHAIN_FILE=/src/cmake/ps3/toolchain.cmake -DCMAKE_BUILD_TYPE=Release
-    cmake --build build-ps3/cmake -j "$(nproc)" --target probe -- -k
-    ppu-strip build-ps3/cmake/probe -o build-ps3/probe.stripped
-    sprxlinker build-ps3/probe.stripped
-    fself build-ps3/probe.stripped build-ps3/EBOOT.BIN
+    cmake --build build-ps3/cmake -j "$(nproc)" --target probe rendertest -- -k
+    for p in probe rendertest; do
+        mkdir -p build-ps3/$p
+        ppu-strip build-ps3/cmake/$p -o build-ps3/$p/stripped
+        sprxlinker build-ps3/$p/stripped
+        fself build-ps3/$p/stripped build-ps3/$p/EBOOT.BIN
+    done
 ' > build-ps3/build.log 2>&1 || { grep -E "error|undefined reference" build-ps3/build.log | head -${LINES_SHOWN:-25}; exit 1; }
-ls -l build-ps3/EBOOT.BIN
+ls -l build-ps3/*/EBOOT.BIN
